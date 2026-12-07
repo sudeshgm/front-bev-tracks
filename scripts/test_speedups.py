@@ -1,0 +1,266 @@
+"""Tests for the runtime speedups in scripts/overlay.py, rfdetr_objects.py and yolopv2_server.py.
+
+    python -m pytest scripts/test_speedups.py -q
+
+No weights or clips needed: a small TorchScript stand-in with YOLOPv2's output
+layout drives infer() and the server. The real-model, real-clip check is
+scripts/regress_speedups.py.
+"""
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import overlay as ov  # noqa: E402
+import rfdetr_objects as rf  # noqa: E402
+
+CAMERA = ov.CylinderCamera(371.8, 923.6, 314.1, 221.3, [0.0, 0.0, 1.65], 640, 480)
+ANCHORS = [torch.tensor([[10, 13], [16, 30], [33, 23]], dtype=torch.float32).view(1, 3, 1, 1, 2),
+           torch.tensor([[30, 61], [62, 45], [59, 119]], dtype=torch.float32).view(1, 3, 1, 1, 2),
+           torch.tensor([[116, 90], [156, 198], [373, 326]], dtype=torch.float32).view(1, 3, 1, 1, 2)]
+
+
+def _pred(seed, dense=0.02, ties=True):
+    """Random YOLOPv2-shaped heads with many overlapping candidates and exact score ties."""
+    gen = torch.Generator().manual_seed(seed)
+    feats = []
+    for n in (80, 40, 20):
+        f = torch.randn(1, 3, 85, n, n, generator=gen) * 1.5
+        f[:, :, 4] -= 4.0
+        hot = torch.rand(1, 3, n, n, generator=gen) < dense
+        f[:, :, 4][hot] += 8.0
+        f[:, :, 5:][hot.unsqueeze(2).expand(-1, -1, 80, -1, -1)] += 1.0
+        if ties:
+            # Copy whole anchor vectors to neighbouring cells: identical scores, shifted boxes.
+            ys, xs = torch.nonzero(hot[0, 0], as_tuple=True)
+            for y, x in zip(ys.tolist()[:20], xs.tolist()[:20]):
+                if x + 1 < n:
+                    f[0, 0, :, y, x + 1] = f[0, 0, :, y, x]
+                    f[0, 1, :, y, x] = f[0, 0, :, y, x]
+        feats.append(f.view(1, 255, n, n))
+    return feats, ANCHORS
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_decode_identical_to_reference(seed):
+    pred = _pred(seed, dense=0.002 + 0.0005 * (seed % 8))
+    for conf in (0.4, 0.25):
+        assert ov.decode_boxes(pred, CAMERA, conf) == ov.decode_boxes_reference(pred, CAMERA, conf)
+
+
+def test_decode_types_and_empty():
+    pred = _pred(0)
+    out = ov.decode_boxes(pred, CAMERA)
+    assert out and all(type(v) is float for row in out for v in row)
+    empty = ([f * 0 - 30 for f in pred[0]], pred[1])
+    assert ov.decode_boxes(empty, CAMERA) == [] == ov.decode_boxes_reference(empty, CAMERA)
+
+
+def test_decode_filtered_box_never_suppresses():
+    """A tiny (< 80 px^2) or off-frame top box must not suppress an overlapping one."""
+    big = torch.tensor([[100.0, 200.0, 140.0, 240.0, 0.8]])
+    tiny = torch.tensor([[100.0, 200.0, 108.0, 209.0, 0.9]])  # 72 px^2
+    off = torch.tensor([[-90.0, 100.0, -1.0, 150.0, 0.95]])
+    boxes = torch.cat([tiny, off, big])
+    out = ov._decode_from_candidates(boxes, CAMERA)
+    assert len(out) == 1 and out[0][4] == pytest.approx(0.8)
+
+
+def test_band_pack_roundtrip_and_cache_lanes(tmp_path):
+    rng = np.random.default_rng(1)
+    bands = []
+    for _ in range(5):
+        band = np.zeros((ov.CONTENT_H, ov.MODEL), np.uint8)
+        for x0 in rng.integers(20, 600, 6):
+            for v in range(150, 360):
+                x = int(x0 + (v - 150) * rng.uniform(-0.3, 0.3))
+                band[v, max(0, x - 2) : x + 3] = 1
+        bands.append(band)
+    packed = ov.pack_bands(bands)
+    assert packed.dtype == np.uint8 and packed.shape == (5, ov.CONTENT_H, ov.MODEL // 8)
+    for i, band in enumerate(bands):
+        assert np.array_equal(ov.unpack_band(packed, i), band)
+    polylines = [ov.lane_polylines(ov.band_mask(b, CAMERA), CAMERA) for b in bands]
+    np.savez_compressed(tmp_path / "band.npz", lane_band=packed)
+    np.savez_compressed(tmp_path / "lines.npz", lanes=np.array(polylines, dtype=object))
+    with np.load(tmp_path / "band.npz", allow_pickle=True) as a, np.load(tmp_path / "lines.npz", allow_pickle=True) as b:
+        la, lb = ov.cache_lanes(a, CAMERA), ov.cache_lanes(b, CAMERA)
+    assert any(len(x) for x in la)
+    assert len(la) == len(lb)
+    for x, y in zip(la, lb):
+        assert len(x) == len(y) and all(np.array_equal(p, q) and p.dtype == q.dtype for p, q in zip(x, y))
+
+
+def _frames_dir(tmp_path, n=7):
+    rng = np.random.default_rng(3)
+    frames = [rng.integers(0, 256, (480, 640, 3), dtype=np.uint8) for _ in range(n)]
+    png, npy = tmp_path / "png", tmp_path / "npy"
+    png.mkdir()
+    npy.mkdir()
+    for i, f in enumerate(frames):
+        cv2.imwrite(str(png / f"{i:04d}.png"), f)
+        np.save(npy / f"{i:04d}.npy", f)
+    np.save(tmp_path / "stack.npy", np.stack(frames))
+    return frames, png, npy, tmp_path / "stack.npy"
+
+
+def test_npy_sources_and_prefetch_same_pixels(tmp_path):
+    frames, png, npy, stack = _frames_dir(tmp_path)
+    for folder in (png, npy, stack):
+        for prefetch in (False, True):
+            reader = ov.frame_reader(ov.open_frames(None, folder, CAMERA, 1), prefetch)
+            got = list(ov.iter_frames(reader))
+            assert len(got) == len(frames)
+            assert all(np.array_equal(a, b) and b.dtype == np.uint8 for a, b in zip(frames, got))
+
+
+def test_prefetch_propagates_errors(tmp_path):
+    (tmp_path / "bad.png").write_bytes(b"not a png")
+    reader = ov.Prefetcher(ov.open_frames(None, tmp_path, CAMERA, 1))
+    with pytest.raises(SystemExit):
+        reader()
+
+
+class _FakeYolo(torch.nn.Module):
+    """YOLOPv2 output layout: ((p3, p4, p5), (anchors)), drivable (B,2,640,640), lanes (B,1,640,640)."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.heads = torch.nn.ModuleList([torch.nn.Conv2d(3, 255, s, stride=s) for s in (8, 16, 32)])
+        for head in self.heads:
+            torch.nn.init.normal_(head.weight, std=0.05)
+            with torch.no_grad():
+                head.bias.view(3, 85)[:, 4] = -2.0
+        for i, a in enumerate(ANCHORS):
+            self.register_buffer(f"anchor{i}", a.clone())
+
+    def forward(self, x):
+        feats = [head(x) * 3.0 for head in self.heads]
+        anchors = [self.anchor0 + 0 * x.mean(), self.anchor1 + 0 * x.mean(), self.anchor2 + 0 * x.mean()]
+        gray = x.mean(1, keepdim=True)
+        lanes = torch.sigmoid((gray - 0.5) * 12.0)
+        drive = torch.cat([1 - lanes, lanes], 1)
+        return (feats, anchors), drive, lanes
+
+
+@pytest.fixture(scope="module")
+def fake_weights(tmp_path_factory):
+    path = tmp_path_factory.mktemp("w") / "fake_yolopv2.pt"
+    traced = torch.jit.trace(_FakeYolo().eval(), torch.rand(1, 3, 640, 640), strict=False, check_trace=False)
+    traced.save(str(path))
+    return path
+
+
+def _clip(tmp_path, n=7):
+    frames, png, npy, stack = _frames_dir(tmp_path, n)
+    motion = tmp_path / "motion.csv"
+    motion.write_text("t_s,speed_mps,yaw_rate_rps\n" + "".join(f"{i * 0.1:.4f},8.0,0.0\n" for i in range(n)))
+    camera = tmp_path / "camera.json"
+    camera.write_text(json.dumps({"fx": 371.8, "fy": 923.6, "cx": 314.1, "cy": 221.3,
+                                  "position_m": [0, 0, 1.65], "width": 640, "height": 480}))
+    samples, _p, _dt = ov.load_motion(motion)
+    return {"png": png, "npy": npy, "stack": stack, "motion": motion, "camera": camera, "samples": samples}
+
+
+def _cache_equal(a, b):
+    with np.load(a, allow_pickle=True) as x, np.load(b, allow_pickle=True) as y:
+        for key in ("boxes", "scores", "edges"):
+            for p, q in zip(x[key], y[key]):
+                assert np.asarray(p).tobytes() == np.asarray(q).tobytes()
+        for p, q in zip(ov.cache_lanes(x, CAMERA), ov.cache_lanes(y, CAMERA)):
+            assert len(p) == len(q) and all(np.array_equal(r, s) for r, s in zip(p, q))
+
+
+def test_infer_variants_identical(tmp_path, fake_weights):
+    clip = _clip(tmp_path)
+    run = lambda name, folder, **kw: ov.infer(ov.open_frames(None, folder, CAMERA, 1), fake_weights, clip["samples"],
+                                              CAMERA, tmp_path / name, **kw)
+    run("legacy.npz", clip["png"], prefetch=False, legacy_decode=True)
+    run("new.npz", clip["png"])
+    run("npy.npz", clip["npy"])
+    run("stack.npz", clip["stack"])
+    run("band.npz", clip["stack"], lane_store="band")
+    with np.load(tmp_path / "legacy.npz", allow_pickle=True) as data:
+        assert sum(len(b) for b in data["boxes"]) > 0, "fake model gave no boxes; test is vacuous"
+        assert sum(len(l) for l in data["lanes"]) > 0
+    for name in ("new.npz", "npy.npz", "stack.npz", "band.npz"):
+        _cache_equal(tmp_path / "legacy.npz", tmp_path / name)
+    with np.load(tmp_path / "band.npz", allow_pickle=True) as data:
+        assert "lanes" not in data.files and "lane_band" in data.files
+
+
+def test_batch_flag_runs(tmp_path, fake_weights):
+    clip = _clip(tmp_path)
+    for b in (1, 3):
+        ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+                 tmp_path / f"b{b}.npz", batch=b)
+    with np.load(tmp_path / "b1.npz", allow_pickle=True) as x, np.load(tmp_path / "b3.npz", allow_pickle=True) as y:
+        assert len(x["boxes"]) == len(y["boxes"]) == len(clip["samples"])
+
+
+def test_gpu_letterbox_close_to_cv2():
+    rng = np.random.default_rng(5)
+    image = rng.integers(0, 256, (480, 640, 3), dtype=np.uint8)
+    image = cv2.GaussianBlur(image, (7, 7), 3)
+    a = ov.letterbox(image)
+    b = ov.letterbox_torch([image], "cpu")
+    assert a.shape == b.shape
+    assert float((a - b).abs().max()) * 255 <= 1.0 + 1e-4
+
+
+def test_server_matches_infer(tmp_path, fake_weights):
+    import yolopv2_server
+
+    clip = _clip(tmp_path)
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+             tmp_path / "direct.npz", legacy_decode=True, prefetch=False)
+    spool = tmp_path / "spool"
+    (spool / "incoming").mkdir(parents=True)
+    for k in range(3):
+        job = {"frames": str(clip["stack"] if k != 1 else clip["png"]), "motion": str(clip["motion"]),
+               "camera": str(clip["camera"]), "cache": str(tmp_path / f"server{k}.npz")}
+        (spool / "incoming" / f"job{k}.json").write_text(json.dumps(job))
+    (spool / "incoming" / "broken.json").write_text("{")
+    assert yolopv2_server.main(["--spool", str(spool), "--weights", str(fake_weights), "--once"]) == 0
+    for k in range(3):
+        _cache_equal(tmp_path / "direct.npz", tmp_path / f"server{k}.npz")
+    assert sorted(p.name for p in (spool / "done").glob("*.json")) == ["job0.json", "job1.json", "job2.json"]
+    assert [p.name for p in (spool / "failed").glob("*.json")] == ["broken.json"]
+
+
+class _FakeRF:
+    def __init__(self):
+        self.calls = []
+
+    def predict(self, images, threshold=0.5):
+        self.calls.append(len(images) if isinstance(images, list) else 1)
+        one = lambda img: type("Det", (), {"xyxy": np.array([[1, 2, 3, 4]], np.float32) + float(img[0, 0, 0]),
+                                           "confidence": np.array([0.9], np.float32),
+                                           "data": {"class_name": np.array(["person"])}})()
+        return [one(i) for i in images] if isinstance(images, list) else one(images)
+
+
+def test_rfdetr_run_clip_batching(tmp_path):
+    frames = [np.full((8, 8, 3), i, np.uint8) for i in range(5)]
+    model = _FakeRF()
+    rows1, names1 = rf.run_clip(model, iter(frames), tmp_path / "a.npz")
+    assert model.calls == [1] * 5
+    model = _FakeRF()
+    rows2, names2 = rf.run_clip(model, iter(frames), tmp_path / "b.npz", batch=2)
+    assert model.calls == [2, 2, 1]
+    assert all(np.array_equal(a, b) for a, b in zip(rows1, rows2)) and [list(n) for n in names1] == [list(n) for n in names2]
+    r, n = rf.load_cache(tmp_path / "b.npz")
+    assert len(r) == 5 and n[0] == ["person"]
+
+
+def test_iter_frames_stops_on_none():
+    items = iter([np.zeros((2, 2, 3), np.uint8), np.ones((2, 2, 3), np.uint8), None])
+    assert len(list(ov.iter_frames(lambda: next(items)))) == 2

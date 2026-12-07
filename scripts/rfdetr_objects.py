@@ -84,21 +84,40 @@ COLOUR = {
 STORE_MIN = 0.2  # scores kept in the cache, so the threshold can change without a rerun
 
 
-def load_model(resolution=None, device="cpu"):
+def load_model(resolution=None, device="cpu", tf32=False, optimize="off"):
+    """RF-DETR Large. tf32 and optimize are approximate speedups, off by default.
+
+    tf32: allow TF32 matmul/conv on Ampere+ GPUs (no effect on the CPU).
+    optimize: "off" (default, the plain fp32 model), "export" (rfdetr >= 1.13:
+    model.inference(compile=False), the eager export-mode graph) or "compile"
+    (model.inference(compile=True), traced/CUDA-graph). With an older rfdetr
+    that has optimize_for_inference(), "export"/"compile" call that instead.
+    """
     from rfdetr import RFDETRLarge
 
+    if tf32:
+        import torch
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     kwargs = {"device": device}
     if resolution:
         kwargs["resolution"] = int(resolution)
     try:
-        return RFDETRLarge(**kwargs)
+        model = RFDETRLarge(**kwargs)
     except TypeError:
-        return RFDETRLarge()
+        model = RFDETRLarge()
+    if optimize in (None, "off"):
+        return model
+    if hasattr(model, "optimize_for_inference"):
+        model.optimize_for_inference(compile=(optimize == "compile"))
+        return model
+    if hasattr(model, "inference"):
+        return model.inference(compile=(optimize == "compile"))
+    raise SystemExit(f"this rfdetr version has neither optimize_for_inference nor inference(); drop --rfdetr-optimize")
 
 
-def detect(model, image_bgr, store_min=STORE_MIN):
-    """One frame, fp32. Returns rows [x1, y1, x2, y2, score] and COCO names."""
-    out = model.predict(np.ascontiguousarray(image_bgr[:, :, ::-1]), threshold=store_min)
+def _parse(out):
     boxes = np.asarray(getattr(out, "xyxy", np.zeros((0, 4))), dtype=np.float32).reshape(-1, 4)
     scores = np.asarray(getattr(out, "confidence", np.zeros(len(boxes))), dtype=np.float32).reshape(-1)
     data = getattr(out, "data", None) or {}
@@ -111,18 +130,48 @@ def detect(model, image_bgr, store_min=STORE_MIN):
     return np.concatenate([boxes, scores[:, None]], 1), names
 
 
-def run_clip(model, frames, cache):
+def detect(model, image_bgr, store_min=STORE_MIN):
+    """One frame, fp32. Returns rows [x1, y1, x2, y2, score] and COCO names."""
+    return _parse(model.predict(np.ascontiguousarray(image_bgr[:, :, ::-1]), threshold=store_min))
+
+
+def detect_many(model, images_bgr, store_min=STORE_MIN):
+    """[(rows, names)] per frame. One frame is exactly detect(); several frames
+    go to model.predict as one list (--rfdetr-batch, approximate)."""
+    if len(images_bgr) == 1:
+        return [detect(model, images_bgr[0], store_min)]
+    outs = model.predict([np.ascontiguousarray(image[:, :, ::-1]) for image in images_bgr], threshold=store_min)
+    if not isinstance(outs, (list, tuple)):
+        outs = [outs]
+    return [_parse(out) for out in outs]
+
+
+def run_clip(model, frames, cache, batch=1):
     """frames: iterable of BGR images. Writes the RF-DETR cache (COCO classes, raw)."""
-    rows, names = [], []
-    for index, image in enumerate(frames):
-        row, name = detect(model, image)
-        rows.append(row.astype(np.float32))
-        names.append(np.asarray(name, dtype=object))
-        if index % 15 == 0:
-            print("rfdetr", index, len(row), flush=True)
+    rows, names, pending = [], [], []
+    batch = max(1, int(batch))
+
+    def flush():
+        for row, name in detect_many(model, pending):
+            if len(rows) % 15 == 0:
+                print("rfdetr", len(rows), len(row), flush=True)
+            rows.append(row.astype(np.float32))
+            names.append(np.asarray(name, dtype=object))
+        pending.clear()
+
+    for image in frames:
+        pending.append(image)
+        if len(pending) >= batch:
+            flush()
+    if pending:
+        flush()
+    save_cache(cache, rows, names)
+    return rows, names
+
+
+def save_cache(cache, rows, names):
     np.savez_compressed(cache, rows=np.array(rows, dtype=object), names=np.array(names, dtype=object),
                         model=np.array("RFDETRLarge fp32 COCO"))
-    return rows, names
 
 
 def load_cache(cache):

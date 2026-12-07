@@ -126,7 +126,54 @@ def load_motion(path):
     return samples, integrate_ego(samples), float(np.median(steps))
 
 
+def _candidates(pred, conf):
+    """Boxes above conf, in model pixels, [x1, y1, x2, y2, score] per row (float32).
+
+    The same tensor code as before, so every value is bit for bit what the old
+    decode_boxes computed (CPU sigmoid results depend on tensor layout, so this
+    part is deliberately left untouched).
+    """
+    feats, anchors = pred
+    strides = [8, 16, 32]
+    candidates = []
+    for index, feat in enumerate(feats):
+        _, _, ny, nx = feat.shape
+        scores = feat.view(1, 3, 85, ny, nx).permute(0, 1, 3, 4, 2).sigmoid()[0]
+        anchor = anchors[index].view(3, 1, 1, 2)
+        gy, gx = torch.meshgrid(torch.arange(ny), torch.arange(nx), indexing="ij")
+        grid = torch.stack((gx, gy), -1).float().view(1, ny, nx, 2)
+        center = (scores[..., 0:2] * 2 - 0.5 + grid) * strides[index]
+        size = (scores[..., 2:4] * 2) ** 2 * anchor
+        score, _kind = scores[..., 5:].max(-1)
+        score = score * scores[..., 4]
+        keep = score > conf
+        if keep.any():
+            candidates.append(
+                torch.cat(
+                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep, None]],
+                    1,
+                )
+            )
+    if not candidates:
+        return None
+    return torch.cat(candidates).detach()
+
+
 def decode_boxes(pred, camera, conf=0.4):
+    """Vehicle boxes in camera pixels, [(x1, y1, x2, y2, score)], highest score first.
+
+    Same result as decode_boxes_reference, element for element: the size filter
+    (< 80 px^2) and the out-of-frame filter run before NMS, which is equivalent
+    because a filtered box never became "kept" in the old loop and so never
+    suppressed another. NMS is torchvision.ops.nms on the survivors in float64
+    (exactly the Python-float IoU of _iou, same strict "> 0.45"), fed with rank
+    scores so the visiting order is exactly the old argsort order, ties included.
+    """
+    return _decode_from_candidates(_candidates(pred, conf), camera)
+
+
+def decode_boxes_reference(pred, camera, conf=0.4):
+    """The original per-box Python NMS loop. Kept for the regression check."""
     feats, anchors = pred
     strides = [8, 16, 32]
     candidates = []
@@ -399,11 +446,15 @@ def open_frames(video, frames, camera, repeat):
     Image files must already be colour. Sorting is by filename. This skips a
     video encode, which would quantise the colour and leave the file untagged.
     """
+    if frames is not None and Path(frames).is_file() and Path(frames).suffix.lower() == ".npy":
+        # One (N, H, W, 3) uint8 BGR array: raw pixels, no PNG encode/decode.
+        stack = np.load(frames, mmap_mode="r")
+        return {"stack": stack, "index": 0, "camera": camera, "repeat": 1}
     if frames is not None:
         paths = sorted(
             path
             for path in Path(frames).iterdir()
-            if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
+            if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".npy"}
         )
         if not paths:
             raise SystemExit(f"no images in {frames}")
@@ -498,10 +549,19 @@ def rim_lines(mask, camera):
 
 def read_frame(source):
     camera = source["camera"]
-    if "paths" in source:
+    if "stack" in source:
+        if source["index"] >= len(source["stack"]):
+            return None
+        image = np.array(source["stack"][source["index"]])
+        source["index"] += 1
+    elif "paths" in source:
         if source["index"] >= len(source["paths"]):
             return None
-        image = cv2.imread(str(source["paths"][source["index"]]), cv2.IMREAD_COLOR)
+        path = source["paths"][source["index"]]
+        if path.suffix.lower() == ".npy":
+            image = np.load(path)  # raw BGR uint8 (H, W, 3), same pixels as the PNG it replaces
+        else:
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         source["index"] += 1
         if image is None:
             raise SystemExit(f"could not read {source['paths'][source['index'] - 1]}")
@@ -516,37 +576,241 @@ def read_frame(source):
     return image
 
 
-def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_code=None, lane_weights=None, lane_config="large", prior_boxes=None):
+class Prefetcher:
+    """Reads (decodes) the next frames in a thread while the models run.
+
+    Same frames, same order as read_frame(source); only the waiting overlaps.
+    The source is used by this thread alone until the reader is exhausted.
+    """
+
+    def __init__(self, source, depth=8):
+        self.source = source
+        import queue
+        import threading
+
+        self._queue = queue.Queue(maxsize=max(1, int(depth)))
+        self._error = None
+        self._thread = threading.Thread(target=self._run, args=(source,), daemon=True)
+        self._thread.start()
+
+    def _run(self, source):
+        try:
+            while True:
+                image = read_frame(source)
+                self._queue.put(image)
+                if image is None:
+                    return
+        except BaseException as error:  # handed to the consumer
+            self._error = error
+            self._queue.put(None)
+
+    def __call__(self):
+        image = self._queue.get()
+        if image is None and self._error is not None:
+            raise self._error
+        return image
+
+
+def iter_frames(reader):
+    """Frames from a frame_reader() until it returns None.
+
+    (iter(reader, None) does not work: it compares each frame array with None.)
+    """
+    while True:
+        image = reader()
+        if image is None:
+            return
+        yield image
+
+
+def frame_reader(source, prefetch=True):
+    """A callable returning the next BGR frame or None, optionally prefetching."""
+    if prefetch:
+        return Prefetcher(source)
+    return lambda: read_frame(source)
+
+
+def letterbox(image):
+    """BGR camera frame -> 1x3x640x640 RGB float tensor (CPU, cv2.resize)."""
+    content = cv2.resize(image, (MODEL, CONTENT_H))
+    canvas = np.full((MODEL, MODEL, 3), 114, np.uint8)
+    canvas[PAD_Y : PAD_Y + CONTENT_H, :] = content
+    return (
+        torch.from_numpy(np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)))
+        .float()
+        .div(255.0)
+        .unsqueeze(0)
+    )
+
+
+def letterbox_torch(images, device):
+    """--yolo-gpu-letterbox (approximate): upload uint8, resize and pad on the device.
+
+    torch bilinear resize, rounded to uint8 like cv2, but cv2 uses fixed-point
+    weights, so pixels can differ by +-1. Measured in scripts/regress_speedups.py.
+    """
+    batch = torch.from_numpy(np.stack(images)).to(device)  # B,H,W,3 uint8 BGR
+    batch = batch.flip(-1).permute(0, 3, 1, 2).float()
+    content = torch.nn.functional.interpolate(batch, size=(CONTENT_H, MODEL), mode="bilinear",
+                                              align_corners=False, antialias=False)
+    content = content.round().clamp(0, 255)
+    canvas = torch.full((len(images), 3, MODEL, MODEL), 114.0, device=device)
+    canvas[:, :, PAD_Y : PAD_Y + CONTENT_H, :] = content
+    return canvas.div(255.0)
+
+
+def lane_band(lanes, index=0):
+    """Lane band (uint8, CONTENT_H x MODEL) of one frame. Thresholded where the
+    tensor lives, so on the GPU only this small uint8 array is copied back."""
+    return (lanes[index, 0, PAD_Y : PAD_Y + CONTENT_H] > 0.5).cpu().numpy().astype(np.uint8)
+
+
+def band_mask(band, camera):
+    return cv2.resize(band, (camera.width, camera.height), interpolation=cv2.INTER_NEAREST) > 0
+
+
+def pack_bands(bands):
+    """(N, CONTENT_H, MODEL) 0/1 uint8 -> bit-packed uint8 (N, CONTENT_H, MODEL / 8)."""
+    if not bands:
+        return np.zeros((0, CONTENT_H, MODEL // 8), np.uint8)
+    return np.packbits(np.asarray(bands, dtype=np.uint8) > 0, axis=-1)
+
+
+def unpack_band(packed, index):
+    return np.unpackbits(packed[index], axis=-1, count=MODEL).astype(np.uint8)
+
+
+def cache_lanes(data, camera):
+    """Per-frame lane polylines of a YOLOPv2 cache (image pixels).
+
+    Old caches store the polylines ("lanes"). A cache written with
+    --lane-store band keeps the bit-packed lane band instead ("lane_band"), and
+    the polylines are computed here, on the CPU job: the same lane_polylines on
+    the same mask, so the same result.
+    """
+    if "lanes" in data.files:
+        return list(data["lanes"])
+    if "lane_band" not in data.files:
+        raise SystemExit("cache has neither lanes nor lane_band")
+    packed = data["lane_band"]
+    return [lane_polylines(band_mask(unpack_band(packed, index), camera), camera) for index in range(len(packed))]
+
+
+def _split_pred(pred, index, batched):
+    if not batched:
+        return pred
+    feats, anchors = pred
+    return [feat[index : index + 1] for feat in feats], anchors
+
+
+def _heads_to_cpu(pred):
+    """Detection heads to the CPU, unchanged values, so the decode is the CPU decode."""
+    feats, anchors = pred
+    return [feat.float().cpu() for feat in feats], [anchor.float().cpu() for anchor in anchors]
+
+
+def _decode(pred, camera, gpu_decode):
+    if pred[0][0].device.type == "cpu":
+        return decode_boxes(pred, camera)
+    if not gpu_decode:
+        return decode_boxes(_heads_to_cpu(pred), camera)
+    # --yolo-gpu-decode (approximate): sigmoid and conf filter on the device,
+    # only the candidate rows come back. GPU and CPU sigmoid differ in the last bit.
+    return _decode_from_candidates(_candidates(pred, 0.4), camera)
+
+
+def _decode_from_candidates(boxes, camera):
+    """Size and frame filters, then NMS. boxes: _candidates() output or None."""
+    if boxes is None:
+        return []
+    order = boxes[:, 4].argsort(descending=True)
+    ordered = boxes[order].cpu().double().numpy()
+    x1, y1, x2, y2, score = ordered.T
+    ok = ~((x2 - x1) * (y2 - y1) < 80)
+    p1x = x1 / MODEL * camera.width
+    p1y = (y1 - PAD_Y) / CONTENT_H * camera.height
+    p2x = x2 / MODEL * camera.width
+    p2y = (y2 - PAD_Y) / CONTENT_H * camera.height
+    ok &= ~((p2x < 0) | (p1x > camera.width) | (p2y < 0) | (p1y > camera.height))
+    survivors = np.flatnonzero(ok)
+    if len(survivors) == 0:
+        return []
+    import torchvision
+
+    rank = -torch.arange(len(survivors), dtype=torch.float64)
+    keep = torchvision.ops.nms(torch.from_numpy(ordered[survivors, :4].copy()), rank, 0.45)
+    chosen = np.sort(survivors[keep.numpy()])
+    return list(zip(p1x[chosen].tolist(), p1y[chosen].tolist(), p2x[chosen].tolist(), p2y[chosen].tolist(),
+                    score[chosen].tolist()))
+
+
+def load_yolopv2(weights, device="cpu"):
+    return torch.jit.load(str(weights), map_location=device).eval()
+
+
+def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_code=None, lane_weights=None,
+          lane_config="large", prior_boxes=None, device="cpu", batch=1, gpu_letterbox=False, gpu_decode=False,
+          lane_store="polylines", prefetch=True, rf_job=None, model=None, legacy_decode=False, reader=None):
+    """YOLOPv2 boxes and lanes for every motion row -> cache.
+
+    Exact by default: device placement, prefetch, the RF-DETR single-decode
+    pass (rf_job) and --lane-store band give the same numbers as before.
+    batch > 1, gpu_letterbox and gpu_decode are approximate and off by default.
+    rf_job: {"model", "cache", "batch"} runs RF-DETR on the same decoded frame,
+    so the clip is read once for both models.
+    """
     torch.set_num_threads(4)
     # The lane mask comes from the same forward pass as the boxes. Reusing boxes
     # still has to run that pass, unless a second model is supplying the lanes.
-    model = None
-    if prior_boxes is None or lane_backend != "twinlite":
-        model = torch.jit.load(str(weights), map_location="cpu").eval()
+    if model is None and (prior_boxes is None or lane_backend != "twinlite"):
+        model = load_yolopv2(weights, device)
+    if prior_boxes is not None and lane_backend == "twinlite":
+        model = None
     lanes_model = load_twinlite(lane_code, lane_weights, lane_config) if lane_backend == "twinlite" else None
-    boxes_out, scores_out, lanes_out, edges_out = [], [], [], []
-    for index in range(len(samples)):
-        image = read_frame(source)
-        if image is None:
-            break
-        mask = None
+    if lanes_model is not None:
+        lane_store = "polylines"
+    batch = max(1, int(batch))
+    boxes_out, scores_out, lanes_out, edges_out, bands_out = [], [], [], [], []
+    rf_rows, rf_names, rf_pending = [], [], []
+    rf_mod = _rfdetr() if rf_job is not None else None
+
+    def flush_rf(force=False):
+        if rf_job is None:
+            return
+        size = max(1, int(rf_job.get("batch", 1)))
+        while rf_pending and (force or len(rf_pending) >= size):
+            chunk, rf_pending[:] = rf_pending[:size], rf_pending[size:]
+            for row, name in rf_mod.detect_many(rf_job["model"], chunk):
+                if len(rf_rows) % 15 == 0:
+                    print("rfdetr", len(rf_rows), len(row), flush=True)
+                rf_rows.append(row.astype(np.float32))
+                rf_names.append(np.asarray(name, dtype=object))
+
+    def process(images, first):
+        preds, lane_maps = [None] * len(images), [None] * len(images)
         if model is not None:
-            content = cv2.resize(image, (MODEL, CONTENT_H))
-            canvas = np.full((MODEL, MODEL, 3), 114, np.uint8)
-            canvas[PAD_Y : PAD_Y + CONTENT_H, :] = content
-            tensor = (
-                torch.from_numpy(np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)))
-                .float()
-                .div(255.0)
-                .unsqueeze(0)
-            )
+            if gpu_letterbox:
+                tensor = letterbox_torch(images, device)
+            else:
+                tensor = torch.cat([letterbox(image) for image in images]).to(device)
             with torch.no_grad():
                 pred, _drive, lanes = model(tensor)
-            if lanes_model is None:
-                band = (lanes[0, 0, PAD_Y : PAD_Y + CONTENT_H] > 0.5).cpu().numpy().astype(np.uint8)
-                mask = cv2.resize(band, (camera.width, camera.height), interpolation=cv2.INTER_NEAREST) > 0
-            if prior_boxes is None:
-                image_boxes = decode_boxes(pred, camera)
+            for i in range(len(images)):
+                preds[i] = _split_pred(pred, i, len(images) > 1 or batch > 1)
+                if lanes_model is None:
+                    band = lane_band(lanes, i)
+                    if lane_store == "band":
+                        bands_out.append(band)
+                    else:
+                        lane_maps[i] = band_mask(band, camera)
+        for i, image in enumerate(images):
+            index = first + i
+            mask = lane_maps[i]
+            if model is not None and prior_boxes is None:
+                if legacy_decode:
+                    image_boxes = decode_boxes_reference(_heads_to_cpu(preds[i]), camera)
+                else:
+                    image_boxes = _decode(preds[i], camera, gpu_decode)
                 ego_boxes, ego_scores = [], []
                 for x1, y1, x2, y2, score in image_boxes:
                     point = camera.lift((x1 + x2) / 2, y2)
@@ -556,30 +820,57 @@ def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_
                     ego_scores.append(score)
                 boxes_out.append(np.asarray(ego_boxes, dtype=np.float32).reshape(-1, 7))
                 scores_out.append(np.asarray(ego_scores, dtype=np.float32))
-        if prior_boxes is not None:
-            boxes_out.append(np.asarray(prior_boxes[index], dtype=np.float32).reshape(-1, 7))
-            row = np.asarray(prior_boxes[index], dtype=np.float32).reshape(-1, 7)
-            scores_out.append(row[:, 6] if len(row) else np.zeros(0, np.float32))
-        if lanes_model is not None:
-            mask, drivable = twinlite_masks(lanes_model, image)
-            edges = rim_lines(drivable, camera)
-        else:
-            edges = []
-        lanes_out.append(lane_polylines(mask, camera))
-        edges_out.append(edges)
-        if index % 15 == 0:
-            print(index, len(boxes_out[-1]), len(lanes_out[-1]), len(edges), flush=True)
+            if prior_boxes is not None:
+                boxes_out.append(np.asarray(prior_boxes[index], dtype=np.float32).reshape(-1, 7))
+                row = np.asarray(prior_boxes[index], dtype=np.float32).reshape(-1, 7)
+                scores_out.append(row[:, 6] if len(row) else np.zeros(0, np.float32))
+            if lanes_model is not None:
+                mask, drivable = twinlite_masks(lanes_model, image)
+                edges = rim_lines(drivable, camera)
+            else:
+                edges = []
+            if lane_store != "band":
+                lanes_out.append(lane_polylines(mask, camera))
+            edges_out.append(edges)
+            if index % 15 == 0:
+                lane_count = len(lanes_out[-1]) if lane_store != "band" else "band"
+                print(index, len(boxes_out[-1]), lane_count, len(edges), flush=True)
+
+    next_frame = reader or frame_reader(source, prefetch)
+    pending, first = [], 0
+    for index in range(len(samples)):
+        image = next_frame()
+        if image is None:
+            break
+        if rf_job is not None:
+            rf_pending.append(image)
+            flush_rf()
+        pending.append(image)
+        if len(pending) >= batch:
+            process(pending, first)
+            first += len(pending)
+            pending = []
+    if pending:
+        process(pending, first)
+    flush_rf(force=True)
     if len(boxes_out) != len(samples):
         raise SystemExit(f"video gave {len(boxes_out)} frames, motion file has {len(samples)}")
-    np.savez_compressed(
-        cache,
+    arrays = dict(
         boxes=np.array(boxes_out, dtype=object),
         scores=np.array(scores_out, dtype=object),
-        lanes=np.array(lanes_out, dtype=object),
         edges=np.array(edges_out, dtype=object),
         lane_space=np.array("image"),
     )
+    if lane_store == "band":
+        arrays["lane_band"] = pack_bands(bands_out)
+    else:
+        arrays["lanes"] = np.array(lanes_out, dtype=object)
+    np.savez_compressed(cache, **arrays)
     print("cached", len(boxes_out), flush=True)
+    if rf_job is not None:
+        if len(rf_rows) != len(samples):
+            raise SystemExit(f"RF-DETR saw {len(rf_rows)} frames, motion file has {len(samples)}")
+        rf_mod.save_cache(rf_job["cache"], rf_rows, rf_names)
 
 
 def _rfdetr():
@@ -601,6 +892,7 @@ def build_frames_rfdetr(samples, poses, cache, camera, rf):
     """
     rf_mod = _rfdetr()
     data = np.load(cache, allow_pickle=True)
+    lanes = cache_lanes(data, camera)
     packed = []
     for index, (sample, pose) in enumerate(zip(samples, poses)):
         objects = rf_mod.frame_objects(rf["rows"][index], rf["names"][index], rf["threshold"])
@@ -632,7 +924,7 @@ def build_frames_rfdetr(samples, poses, cache, camera, rf):
                 "scores": np.asarray(scores, dtype=np.float64),
                 "labels": np.asarray(labels, dtype=np.int64),
                 "maps": {
-                    "road_line": list(data["lanes"][index]),
+                    "road_line": list(lanes[index]),
                     "road_edge": [],
                 },
                 "image_boxes": raw,
@@ -752,6 +1044,7 @@ def track_colour(track):
 
 def build_frames(samples, poses, cache, camera):
     data = np.load(cache, allow_pickle=True)
+    lanes = cache_lanes(data, camera)
     packed = []
     for index, (sample, pose) in enumerate(zip(samples, poses)):
         raw = kept_boxes(data["boxes"][index])
@@ -772,7 +1065,7 @@ def build_frames(samples, poses, cache, camera):
                 "scores": np.asarray(scores, dtype=np.float64),
                 "labels": np.asarray(labels, dtype=np.int64),
                 "maps": {
-                    "road_line": list(data["lanes"][index]),
+                    "road_line": list(lanes[index]),
                     "road_edge": [],
                 },
                 "image_boxes": raw,
@@ -988,7 +1281,8 @@ def draw_kind_boxes(image, frame, matched, kind_of, camera):
 def main():
     parser = argparse.ArgumentParser(description="Front view and bird's-eye overlay for one clip.")
     parser.add_argument("--video", type=Path, help="Colour video, one view. Omit if --frames is set.")
-    parser.add_argument("--frames", type=Path, help="Directory of colour images, sorted by name, one per motion row.")
+    parser.add_argument("--frames", type=Path, help="Directory of colour images (.png/.jpg/.npy), sorted by name, one per "
+                        "motion row, or one (N, H, W, 3) uint8 BGR .npy file.")
     parser.add_argument("--motion", required=True, type=Path)
     parser.add_argument("--camera", required=True, type=Path)
     parser.add_argument("--weights", required=True, type=Path, help="TorchScript YOLOPv2, 1x3x640x640 input")
@@ -1016,6 +1310,24 @@ def main():
                         help="Pedestrian/cyclist tracks under --rfdetr. kalman: VRU smoother (walking <= 2.5 m/s, "
                              "cycling <= 8 m/s, range^2 noise, outlier gate, stationary hold; qdtrack/vru_motion.py). "
                              "legacy: the vehicle smooth_world, as before. Vehicles always keep smooth_world.")
+    speed = parser.add_argument_group("runtime (see docs/RUNTIME_SPEEDUPS.md)")
+    speed.add_argument("--device", default="cpu", help="YOLOPv2 device. On a GPU the heads stay there until decode and "
+                       "only a uint8 lane band is copied back (exact).")
+    speed.add_argument("--no-prefetch", action="store_true", help="Decode frames in the main thread (exact either way).")
+    speed.add_argument("--no-single-decode", action="store_true",
+                       help="With --rfdetr, read the clip a second time for RF-DETR instead of feeding it the frame "
+                            "YOLOPv2 got (exact either way).")
+    speed.add_argument("--lane-store", choices=("polylines", "band"), default="polylines",
+                       help="band: the cache keeps the bit-packed YOLOPv2 lane band and the polylines are computed when "
+                            "the cache is read (CPU job). Same polylines.")
+    speed.add_argument("--legacy-decode", action="store_true", help="The old per-box Python NMS loop (same boxes).")
+    speed.add_argument("--yolo-batch", type=int, default=1, help="APPROXIMATE. YOLOPv2 frames per forward pass.")
+    speed.add_argument("--yolo-gpu-letterbox", action="store_true", help="APPROXIMATE. Resize and pad on the device.")
+    speed.add_argument("--yolo-gpu-decode", action="store_true", help="APPROXIMATE. Sigmoid and conf filter on the device.")
+    speed.add_argument("--rfdetr-batch", type=int, default=1, help="APPROXIMATE. RF-DETR frames per predict call.")
+    speed.add_argument("--rfdetr-tf32", action="store_true", help="APPROXIMATE. TF32 matmul on Ampere+ GPUs.")
+    speed.add_argument("--rfdetr-optimize", choices=("off", "export", "compile"), default="off",
+                       help="APPROXIMATE. RF-DETR optimised graph (inference()/optimize_for_inference()).")
     args = parser.parse_args()
     global VRU_SMOOTHER
     VRU_SMOOTHER = args.vru_smoother
@@ -1045,21 +1357,32 @@ def main():
         or not image_lanes
         or (args.lane_backend == "twinlite" and not cached_edges)
     )
+    rf = None
+    rf_mod = _rfdetr() if args.rfdetr else None
+    rf_cache = (args.rfdetr_cache or rf_mod.default_cache(cache)) if args.rfdetr else None
+    rf_needed = args.rfdetr and (args.recompute or not rf_cache.exists())
+
+    def rf_model():
+        return rf_mod.load_model(args.rfdetr_resolution, args.rfdetr_device, tf32=args.rfdetr_tf32,
+                                 optimize=args.rfdetr_optimize)
+
+    rf_job = None
     if fresh:
+        if rf_needed and not args.no_single_decode:
+            rf_job = {"model": rf_model(), "cache": rf_cache, "batch": args.rfdetr_batch}
         infer(
             source, args.weights, samples, camera, cache,
             lane_backend=args.lane_backend, lane_code=args.lane_code, lane_weights=args.lane_weights,
-            lane_config=args.lane_config, prior_boxes=prior,
+            lane_config=args.lane_config, prior_boxes=prior, device=args.device, batch=args.yolo_batch,
+            gpu_letterbox=args.yolo_gpu_letterbox, gpu_decode=args.yolo_gpu_decode, lane_store=args.lane_store,
+            prefetch=not args.no_prefetch, rf_job=rf_job, legacy_decode=args.legacy_decode,
         )
         source = open_frames(args.video, args.frames, camera, args.repeat)
-    rf = None
     if args.rfdetr:
-        rf_mod = _rfdetr()
-        rf_cache = args.rfdetr_cache or rf_mod.default_cache(cache)
-        if args.recompute or not rf_cache.exists():
-            model = rf_mod.load_model(args.rfdetr_resolution, args.rfdetr_device)
-            frames = (image for image in iter(lambda: read_frame(source), None))
-            rf_mod.run_clip(model, frames, rf_cache)
+        if rf_needed and rf_job is None:
+            model = rf_model()
+            frames = iter_frames(frame_reader(source, not args.no_prefetch))
+            rf_mod.run_clip(model, frames, rf_cache, batch=args.rfdetr_batch)
             source = open_frames(args.video, args.frames, camera, args.repeat)
         rows, names = rf_mod.load_cache(rf_cache)
         if len(rows) != len(samples):
