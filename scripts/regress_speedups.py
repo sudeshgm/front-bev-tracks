@@ -48,6 +48,12 @@ def load_old(work, old_ref=None, old_dir=None):
             text = subprocess.run(["git", "-C", str(ROOT), "show", f"{old_ref}:scripts/{name}"],
                                   check=True, capture_output=True, text=True).stdout
             (folder / name).write_text(text)
+    # 8ffdcb6 used score[keep, None], which IndexError's on torch 2.5.1 (mask
+    # [3,H,W] vs [3,1,H,W]). unsqueeze(1) is what torch 2.15 computed.
+    overlay = folder / "overlay.py"
+    overlay.write_text(
+        overlay.read_text().replace("score[keep, None]", "score[keep].unsqueeze(1)")
+    )
     mods = {}
     for key, name in (("overlay", "overlay.py"), ("rf", "rfdetr_objects.py")):
         spec = importlib.util.spec_from_file_location(f"old_{key}", folder / name)

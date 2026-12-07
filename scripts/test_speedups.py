@@ -63,6 +63,39 @@ def test_decode_types_and_empty():
     assert ov.decode_boxes(empty, CAMERA) == [] == ov.decode_boxes_reference(empty, CAMERA)
 
 
+def test_candidates_t4_mask_index_shapes():
+    """Torch 2.5.1 (the Modal T4 run) raised IndexError in _candidates / the
+    original decode_boxes on `score[keep, None]`.
+
+    keep is [3, H, W]. That index is parsed as (mask, newaxis): 2.5.1 inserts
+    a dim first, so the mask is checked against a [3, 1, H, W] tensor (80, 40
+    and 20 were all in the log). torch 2.15 already treated it as
+    score[keep].unsqueeze(1), which is why the same tests passed on the CPU
+    box. This test uses those exact shapes and checks that unsqueeze(1) is
+    what we use, and that it matches score[keep, None] when that form works.
+    """
+    for n in (80, 40, 20):
+        score = torch.arange(3 * n * n, dtype=torch.float32).reshape(3, n, n)
+        keep = torch.zeros(3, n, n, dtype=torch.bool)
+        keep[0, 0, 0] = True
+        keep[1, n // 2, n // 2] = True
+        keep[2, n - 1, n - 1] = True
+        got = score[keep].unsqueeze(1)
+        assert got.shape == (int(keep.sum()), 1)
+        try:
+            legacy = score[keep, None]
+        except IndexError as error:
+            # The T4 / torch 2.5.1 semantics: mask [3,n,n] vs tensor [3,1,n,n].
+            message = str(error)
+            assert f"[3, {n}, {n}]" in message and f"[3, 1, {n}, {n}]" in message
+        else:
+            assert torch.equal(legacy, got)
+    pred = _pred(0)
+    boxes = ov._candidates(pred, 0.4)
+    assert boxes is not None and boxes.ndim == 2 and boxes.shape[1] == 5
+    assert ov.decode_boxes(pred, CAMERA) == ov.decode_boxes_reference(pred, CAMERA)
+
+
 def test_decode_filtered_box_never_suppresses():
     """A tiny (< 80 px^2) or off-frame top box must not suppress an overlapping one."""
     big = torch.tensor([[100.0, 200.0, 140.0, 240.0, 0.8]])

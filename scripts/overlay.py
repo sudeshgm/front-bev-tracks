@@ -129,9 +129,13 @@ def load_motion(path):
 def _candidates(pred, conf):
     """Boxes above conf, in model pixels, [x1, y1, x2, y2, score] per row (float32).
 
-    The same tensor code as before, so every value is bit for bit what the old
-    decode_boxes computed (CPU sigmoid results depend on tensor layout, so this
-    part is deliberately left untouched).
+    The same tensor arithmetic as the original decode_boxes, so every value is
+    bit for bit what that path computed (CPU sigmoid results depend on tensor
+    layout, so this part is left as-is). The gathered score column uses
+    score[keep].unsqueeze(1), not score[keep, None]: torch 2.5.1 treats the
+    latter as inserting a dim before the mask (mask [3, H, W] vs tensor
+    [3, 1, H, W] at index 1). torch 2.15 already computed unsqueeze(1).
+    Values are identical; only the index is written in a shape-agnostic way.
     """
     feats, anchors = pred
     strides = [8, 16, 32]
@@ -150,7 +154,7 @@ def _candidates(pred, conf):
         if keep.any():
             candidates.append(
                 torch.cat(
-                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep, None]],
+                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep].unsqueeze(1)],
                     1,
                 )
             )
@@ -191,7 +195,7 @@ def decode_boxes_reference(pred, camera, conf=0.4):
         if keep.any():
             candidates.append(
                 torch.cat(
-                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep, None]],
+                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep].unsqueeze(1)],
                     1,
                 )
             )

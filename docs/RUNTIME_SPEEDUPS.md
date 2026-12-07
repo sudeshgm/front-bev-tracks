@@ -13,6 +13,14 @@ box's KITTI clips) and `scripts/test_speedups.py` (no weights needed).
     python scripts/regress_speedups.py --clips clips.json --weights yolopv2.pt \
         --work /tmp/regress --out regress.json [--device cuda] [--rfdetr NAME,...]
 
+The candidate gather uses `score[keep].unsqueeze(1)`, not `score[keep, None]`.
+torch 2.5.1 (the first Modal T4 run) treats the latter as inserting a dim
+before the mask, and raises `IndexError` (`mask [3, H, W]` vs tensor
+`[3, 1, H, W]` at index 1). torch 2.15 already computed `unsqueeze(1)`, so
+the boxes stay bit-identical. `scripts/regress_speedups.py` applies the same
+one-line rewrite when it loads the old `8ffdcb6` decoder, otherwise that
+reference path would crash on 2.5.1 too.
+
 This box has no GPU. CPU timings are below; GPU timings need the bundle in
 `/workspace/better-yolopv2/gpu-runtime-speedups-bundle` (or a copy of that
 folder) run with `bash run_gpu.sh` on a T4/A100.
