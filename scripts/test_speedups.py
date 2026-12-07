@@ -339,6 +339,76 @@ def test_server_matches_infer(tmp_path, fake_weights):
     assert [p.name for p in (spool / "failed").glob("*.json")] == ["broken.json"]
 
 
+def test_cold_first_call_only_wraps_first_forward(tmp_path, fake_weights, monkeypatch):
+    clip = _clip(tmp_path)
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+             tmp_path / "plain.npz", legacy_decode=True, prefetch=False)
+    entered = []
+    real = torch.jit.optimized_execution
+
+    def spy(flag):
+        entered.append(flag)
+        return real(flag)
+
+    monkeypatch.setattr(torch.jit, "optimized_execution", spy)
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+             tmp_path / "cold.npz", cold_first_call=True)
+    assert entered == [False]  # once, for frame 0 only
+    entered.clear()
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+             tmp_path / "default.npz")
+    assert entered == []  # off by default
+    for name in ("cold.npz", "default.npz"):
+        _cache_equal(tmp_path / "plain.npz", tmp_path / name)
+
+
+def test_server_match_cold_first_frame_flag(tmp_path, fake_weights):
+    import yolopv2_server
+
+    clip = _clip(tmp_path)
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+             tmp_path / "direct.npz", legacy_decode=True, prefetch=False)
+    spool = tmp_path / "spool"
+    (spool / "incoming").mkdir(parents=True)
+    job = {"frames": str(clip["stack"]), "motion": str(clip["motion"]), "camera": str(clip["camera"]),
+           "cache": str(tmp_path / "server.npz")}
+    (spool / "incoming" / "job.json").write_text(json.dumps(job))
+    assert yolopv2_server.main(["--spool", str(spool), "--weights", str(fake_weights), "--once",
+                                "--match-cold-first-frame"]) == 0
+    _cache_equal(tmp_path / "direct.npz", tmp_path / "server.npz")
+
+
+def test_regress_reports_box_delta_when_boxes_differ(tmp_path, fake_weights):
+    import regress_speedups as rs
+
+    clip = _clip(tmp_path)
+    ov.infer(ov.open_frames(None, clip["stack"], CAMERA, 1), fake_weights, clip["samples"], CAMERA, tmp_path / "a.npz")
+    with np.load(tmp_path / "a.npz", allow_pickle=True) as data:
+        arrays = {k: data[k] for k in data.files}
+    assert rs.compare_yolo_exact(tmp_path / "a.npz", tmp_path / "a.npz", CAMERA)["identical"]
+    boxes = list(arrays["boxes"])
+    frame = next(i for i, b in enumerate(boxes) if len(b))
+    boxes[frame] = np.asarray(boxes[frame]).copy()
+    boxes[frame][0, 0] += 0.25
+    arrays["boxes"] = np.empty(len(boxes), dtype=object)
+    for i, b in enumerate(boxes):
+        arrays["boxes"][i] = b
+    np.savez(tmp_path / "b.npz", **arrays)
+    out = rs.compare_yolo_exact(tmp_path / "a.npz", tmp_path / "b.npz", CAMERA)
+    assert not out["identical"] and not out["boxes"][0]
+    assert out["box_delta"]["frames_differing"] == [frame]
+    assert out["scores"][0] and out["edges"][0] and out["lanes"][0]
+
+
+def test_cold_warm_probe_runs(tmp_path, fake_weights):
+    import regress_speedups as rs
+
+    clip = _clip(tmp_path)
+    probe = rs.cold_warm_probe(fake_weights, {"frames": str(clip["stack"]), "camera": str(clip["camera"])}, "cpu")
+    assert probe["cold_vs_cold_repeat_identical"] and probe["cold_opt_vs_cold_identical"]
+    assert probe["call1_vs_call2_max_abs_delta"] == 0.0
+
+
 class _FakeRF:
     def __init__(self):
         self.calls = []

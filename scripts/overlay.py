@@ -765,12 +765,20 @@ def load_yolopv2(weights, device="cpu"):
 
 def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_code=None, lane_weights=None,
           lane_config="large", prior_boxes=None, device="cpu", batch=1, gpu_letterbox=False, gpu_decode=False,
-          lane_store="polylines", prefetch=True, rf_job=None, model=None, legacy_decode=False, reader=None):
+          lane_store="polylines", prefetch=True, rf_job=None, model=None, legacy_decode=False, reader=None,
+          cold_first_call=False):
     """YOLOPv2 boxes and lanes for every motion row -> cache.
 
     Exact by default: device placement, prefetch, the RF-DETR single-decode
     pass (rf_job) and --lane-store band give the same numbers as before.
     batch > 1, gpu_letterbox and gpu_decode are approximate and off by default.
+    cold_first_call (off by default, for a model reused across splits): run the
+    first forward of this call with torch.jit.optimized_execution(False). A
+    TorchScript model's first call in a process is the profiling run; later calls
+    run the optimised (possibly fused) graph, which on a GPU can differ in the
+    last bits. The old one-process-per-split path always ran frame 0 cold, a
+    persistent server runs it warm. Whether this flag reproduces the cold numbers
+    is measured on a GPU by scripts/regress_speedups.py (cold_warm_probe).
     rf_job: {"model", "cache", "batch"} runs RF-DETR on the same decoded frame,
     so the clip is read once for both models.
     """
@@ -809,7 +817,11 @@ def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_
             else:
                 tensor = torch.cat([letterbox(image) for image in images]).to(device)
             with torch.no_grad():
-                pred, _drive, lanes = model(tensor)
+                if cold_first_call and first == 0:
+                    with torch.jit.optimized_execution(False):
+                        pred, _drive, lanes = model(tensor)
+                else:
+                    pred, _drive, lanes = model(tensor)
             for i in range(len(images)):
                 preds[i] = _split_pred(pred, i, len(images) > 1 or batch > 1)
                 if lanes_model is None:

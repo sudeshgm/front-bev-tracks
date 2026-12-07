@@ -93,6 +93,12 @@ def compare_yolo_exact(ref_cache, cand_cache, camera):
             out[key] = frames_equal(list(a[key]), list(b[key]))
         out["lanes"] = frames_equal(new.cache_lanes(a, camera), new.cache_lanes(b, camera))
         out["identical"] = all(v[0] for v in out.values())
+        if not out["boxes"][0]:
+            # How big is the difference? IoU-matched max coordinate / score delta, and which frames.
+            out["box_delta"] = match_delta(list(a["boxes"]), list(b["boxes"]))
+            out["box_delta"]["frames_differing"] = [
+                i for i, (x, y) in enumerate(zip(a["boxes"], b["boxes"]))
+                if np.asarray(x).tobytes() != np.asarray(y).tobytes()]
     return out
 
 
@@ -295,6 +301,55 @@ def decode_micro(clip, model, device, repeats=3):
             "lane_polylines_ms": 1000 * t_poly / n}
 
 
+def cold_warm_probe(weights, clip, device, repeats=3):
+    """Does a TorchScript model's first call differ from its later calls?
+
+    Everything on frame 0 of the first clip, heads and lane output compared bit for bit:
+      cold      first call of a freshly loaded model (what a new process does), `repeats` fresh loads
+      warm      2nd and 3rd call of one model
+      cold_opt  first call under torch.jit.optimized_execution(False) (the --match-cold-first-frame mitigation)
+    The first-call (profiling) run uses the unoptimised graph; later calls use the optimised, possibly fused one.
+    """
+    import torch
+
+    camera = new.CylinderCamera.load(clip["camera"])
+    image = new.read_frame(clip_source(new, clip, camera))
+    x = new.letterbox(image).to(device)
+
+    def call(model, ctx=None):
+        with torch.no_grad():
+            if ctx is None:
+                pred, _d, lanes = model(x)
+            else:
+                with ctx:
+                    pred, _d, lanes = model(x)
+        if device.startswith("cuda"):
+            torch.cuda.synchronize()
+        return [f.detach().float().cpu().clone() for f in pred[0]] + [lanes.detach().float().cpu().clone()]
+
+    def same(a, b):
+        return all(torch.equal(u, v) for u, v in zip(a, b))
+
+    def delta(a, b):
+        return max(float((u - v).abs().max()) for u, v in zip(a, b))
+
+    out = {"device": device}
+    colds = [call(new.load_yolopv2(weights, device)) for _ in range(repeats)]
+    out["cold_vs_cold_repeat_identical"] = all(same(colds[0], c) for c in colds[1:])
+    model = new.load_yolopv2(weights, device)
+    first, second, third = call(model), call(model), call(model)
+    out["call1_vs_call2_identical"] = same(first, second)
+    out["call2_vs_call3_identical"] = same(second, third)
+    out["call1_vs_call2_max_abs_delta"] = delta(first, second)
+    out["cold_vs_warm_identical"] = same(colds[0], third)
+    out["cold_opt_vs_cold_identical"] = None
+    cold_opt = call(new.load_yolopv2(weights, device), torch.jit.optimized_execution(False))
+    out["cold_opt_vs_cold_identical"] = same(cold_opt, colds[0])
+    out["cold_opt_vs_warm_identical"] = same(cold_opt, third)
+    out["cold_opt_vs_cold_max_abs_delta"] = delta(cold_opt, colds[0])
+    return out
+
+
 def png_vs_npy(clip, work):
     """Frame handoff cost: write+read PNG (old split handoff) vs raw .npy."""
     import cv2
@@ -346,6 +401,9 @@ def main(argv=None):
     parser.add_argument("--rfdetr-approx", default="", help="Subset of --rfdetr for the approximate RF-DETR variants.")
     parser.add_argument("--yolo-batches", default="8,16")
     parser.add_argument("--rfdetr-batch", type=int, default=4)
+    parser.add_argument("--cold-check-max-frames", type=int, default=100,
+                        help="GPU only: run the fresh-model (cold) reference and mitigation checks on clips up to this many frames.")
+    parser.add_argument("--force-cold-checks", action="store_true", help="Run the cold/warm checks on CPU too (testing the harness).")
     parser.add_argument("--skip", default="", help="Comma list of steps to skip: approx,server,handoff,rfapprox,compile")
     args = parser.parse_args(argv)
     skip = set(filter(None, args.skip.split(",")))
@@ -365,6 +423,13 @@ def main(argv=None):
     except Exception:
         report["rfdetr_version"] = None
     report["cold_start"] = cold_start(args.weights, args.device)
+    if clips:
+        try:
+            report["cold_warm_probe"] = cold_warm_probe(args.weights, clips[0], args.device)
+            print("cold_warm_probe", json.dumps(report["cold_warm_probe"]), flush=True)
+        except Exception as error:
+            report["cold_warm_probe"] = {"error": {"type": type(error).__name__, "message": str(error),
+                                                    "trace": traceback.format_exc()}}
     model, report["model_load_s"] = timed(lambda: new.load_yolopv2(args.weights, args.device))
     rf_names = set(filter(None, args.rfdetr.split(",")))
     rf_approx = set(filter(None, args.rfdetr_approx.split(","))) or rf_names
@@ -404,8 +469,28 @@ def main(argv=None):
             add("old_infer", t)
         if args.device != "cpu":
             # Control: is the old GPU path itself run-to-run deterministic on this GPU?
-            if run("A2_old_rerun", lambda: old_gpu_infer(old, model, clip, camera, samples, work / "A2.npz", args.device, sync)) is not None and (work / "A.npz").exists():
+            # (old_gpu_infer returns None; the wrapper returns True so run() can tell success from a recorded error.)
+            if run("A2_old_rerun", lambda: (old_gpu_infer(old, model, clip, camera, samples, work / "A2.npz", args.device, sync), True)[1]) \
+                    and (work / "A.npz").exists():
                 r["A2_old_rerun_vs_old"] = compare_yolo_exact(work / "A.npz", work / "A2.npz", camera)
+
+        if (args.device != "cpu" or args.force_cold_checks) and len(samples) <= args.cold_check_max_frames:
+            # The old production path starts a fresh process per split, so its frame 0 is the first call of a fresh
+            # TorchScript model. A_cold is that. A is the same loop on the model the regression has already used.
+            def _cold_ref():
+                fresh = new.load_yolopv2(args.weights, args.device)
+                old_gpu_infer(old, fresh, clip, camera, samples, work / "A_cold.npz", args.device, sync)
+                return True
+            if run("A_cold", _cold_ref):
+                r["A_cold_vs_A_warm_model"] = compare_yolo_exact(work / "A_cold.npz", work / "A.npz", camera)
+                # The persistent-server situation: warm shared model against the cold per-process reference.
+                if run("B_warm_vs_cold", lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
+                        work / "Bw.npz", device=args.device, model=model), True)[1]):
+                    r["B_warm_vs_A_cold"] = compare_yolo_exact(work / "A_cold.npz", work / "Bw.npz", camera)
+                # The mitigation: frame 0 unoptimised on the shared model.
+                if run("B_cold_first_call", lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
+                        work / "Bc.npz", device=args.device, model=model, cold_first_call=True), True)[1]):
+                    r["B_cold_first_call_vs_A_cold"] = compare_yolo_exact(work / "A_cold.npz", work / "Bc.npz", camera)
 
         # B: new default path (prefetch, vectorised NMS, GPU-resident outputs on a GPU).
         out = run("B_default", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B.npz",
@@ -686,6 +771,12 @@ def summary(report):
             row[key] = r[key]
             ok &= r[key]
         rows[name] = row
+    extras = {}
+    for name, r in report["clips"].items():
+        row = {k: bool(r[k]["identical"]) for k in ("A2_old_rerun_vs_old", "A_cold_vs_A_warm_model", "B_warm_vs_A_cold",
+                                                    "B_cold_first_call_vs_A_cold") if k in r}
+        if row:
+            extras[name] = row
     errors = {name: {k: v for k, v in r.items() if k.endswith("_error")}
               for name, r in report["clips"].items()}
     errors = {k: v for k, v in errors.items() if v}
@@ -697,7 +788,8 @@ def summary(report):
         else:
             ok &= report["server"]["identical"]
     return {"all_exact_identical": bool(ok), "server_identical": report.get("server", {}).get("identical"),
-            "errors": errors, "per_clip": rows}
+            "errors": errors, "cold_warm_probe": report.get("cold_warm_probe"), "cold_warm_checks": extras,
+            "per_clip": rows}
 
 
 if __name__ == "__main__":

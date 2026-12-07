@@ -123,3 +123,24 @@ The cache is still an `.npz`. Instead of object-array `lanes` it has
 `INTER_NEAREST` and runs the same `lane_polylines`. `build_frames` and
 `build_frames_rfdetr` go through that helper, so a band cache and a polyline
 cache produce the same tracks. A cache with `lanes` is read as before.
+
+## Frame 0 and TorchScript call history (T4 finding at 82f0c99)
+
+On the T4, 11 of 12 clips were bit-identical to the old path. On `kitti_city_cyclist_candidate` frame 0 had
+different YOLO boxes (scores, edges, lanes and tracks identical). Findings:
+
+- Only the first clip of the run was affected, and only frame 0. The decode/NMS code is verified identical to the
+  reference on 24 synthetic seeds and on every other clip.
+- The old-vs-old control (`A2_old_rerun_vs_old`) was never recorded: `old_gpu_infer` returns `None` and the guard was
+  `is not None`. That was a harness bug and is fixed, so it cannot be used as evidence about the old run.
+- Leading explanation (to be confirmed on a GPU, cannot be reproduced on CPU where cold == warm bit for bit):
+  the first call of a freshly loaded TorchScript model is the profiling run; later calls run the optimised graph,
+  which on CUDA can differ in the last bits. The old reference took the cold call on the first clip, while B/B0/D/H
+  ran on the already warm shared model. Production old = one process per split, so every split's frame 0 is cold;
+  a persistent server makes frame 0 of every job after the first one warm.
+- `regress_speedups.py` now measures this: `cold_warm_probe` (cold vs cold repeat, call 1 vs 2 vs 3, cold vs
+  `optimized_execution(False)`), `A_cold_vs_A_warm_model`, `B_warm_vs_A_cold`, `B_cold_first_call_vs_A_cold`, and
+  box deltas (`box_delta`) whenever boxes differ.
+- Opt-in mitigation, off by default: `infer(..., cold_first_call=True)` / `yolopv2_server.py --match-cold-first-frame`
+  run the first forward of each job under `torch.jit.optimized_execution(False)`. Whether that reproduces the cold
+  numbers is what `cold_warm_probe.cold_opt_vs_cold_identical` and `B_cold_first_call_vs_A_cold` say on the GPU.

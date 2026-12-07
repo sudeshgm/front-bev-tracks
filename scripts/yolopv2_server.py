@@ -69,7 +69,7 @@ def run_job(state, args, model, rf_model):
         device=args.device, batch=args.yolo_batch, gpu_letterbox=args.yolo_gpu_letterbox,
         gpu_decode=args.yolo_gpu_decode, lane_store=job.get("lane_store", args.lane_store),
         prefetch=state["reader"] is None and args.prefetch_depth > 0, rf_job=rf_job, model=model,
-        reader=state["reader"],
+        reader=state["reader"], cold_first_call=args.match_cold_first_frame,
     )
 
 
@@ -95,6 +95,9 @@ def main(argv=None):
     parser.add_argument("--yolo-gpu-letterbox", action="store_true", help="APPROXIMATE.")
     parser.add_argument("--yolo-gpu-decode", action="store_true", help="APPROXIMATE.")
     parser.add_argument("--lane-store", choices=("polylines", "band"), default="polylines")
+    parser.add_argument("--match-cold-first-frame", action="store_true",
+                        help="Run frame 0 of every job unoptimised, like the first call of a fresh process (the old "
+                             "one-process-per-split path). Off by default; see cold_warm_probe in regress_speedups.py.")
     parser.add_argument("--prefetch-depth", type=int, default=64, help="Frames decoded ahead (0: no prefetch).")
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--once", action="store_true", help="Exit when the queue is empty.")
