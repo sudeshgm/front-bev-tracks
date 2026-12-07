@@ -96,6 +96,76 @@ def test_candidates_t4_mask_index_shapes():
     assert ov.decode_boxes(pred, CAMERA) == ov.decode_boxes_reference(pred, CAMERA)
 
 
+def test_candidates_tensors_follow_pred_device(monkeypatch):
+    """Every tensor the decode path creates must live on pred.device.
+
+    We have no GPU here, so the check is a mock: torch.arange in _detection_grid
+    must be given device= (the T4 crash was a CPU arange plus a CUDA head),
+    the returned grid must match scores.device / dtype, and _align must move
+    a CPU anchor onto the head device. A Meta-device grid is used so we can
+    observe a non-default device without CUDA.
+    """
+    ov._GRID.clear()
+    seen = []
+    real_arange = torch.arange
+
+    def arange(*args, **kwargs):
+        assert "device" in kwargs, "torch.arange in the decode path must pass device="
+        seen.append(torch.device(kwargs["device"]))
+        return real_arange(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "arange", arange)
+    pred = _pred(0)
+    want = pred[0][0].device
+    boxes = ov._candidates(pred, 0.4)
+    assert boxes is not None and boxes.device == want
+    assert seen and all(d == want for d in seen)
+    monkeypatch.undo()
+    # NMS itself runs on the CPU after a .cpu().numpy() copy; compare with the
+    # real arange.
+    assert ov.decode_boxes(pred, CAMERA) == ov.decode_boxes_reference(pred, CAMERA)
+
+    # Explicit non-default device on the grid helper (meta needs no allocator).
+    ov._GRID.clear()
+    meta = torch.device("meta")
+    grid = ov._detection_grid(20, 20, meta, torch.float32)
+    assert grid.device == meta and grid.shape == (1, 20, 20, 2) and grid.dtype == torch.float32
+    cpu = torch.zeros(1, 3, 1, 1, 2)
+    aligned = ov._align(cpu, grid)
+    assert aligned.device == meta and aligned.dtype == torch.float32
+
+
+def test_decode_path_static_device_kwargs():
+    """torch.arange/zeros/ones/empty/full/tensor in the GPU decode helpers
+    must pass device=. _decode_from_candidates is excluded: it runs after a
+    .cpu().numpy() copy and is intentionally on the CPU.
+    """
+    import ast
+    import inspect
+
+    src = Path(ov.__file__).read_text()
+    tree = ast.parse(src)
+    names = {"_candidates", "_detection_grid", "_align", "decode_boxes", "decode_boxes_reference", "_decode"}
+    factories = {"arange", "zeros", "ones", "empty", "full", "tensor", "as_tensor"}
+    bad = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name not in names:
+            continue
+        for call in ast.walk(node):
+            if not isinstance(call, ast.Call):
+                continue
+            func = call.func
+            name = None
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "torch":
+                name = func.attr
+            if name not in factories:
+                continue
+            keys = {kw.arg for kw in call.keywords if kw.arg}
+            if "device" not in keys:
+                bad.append((node.name, name, getattr(call, "lineno", "?")))
+    assert not bad, f"decode-path factory calls missing device=: {bad}"
+
+
 def test_decode_filtered_box_never_suppresses():
     """A tiny (< 80 px^2) or off-frame top box must not suppress an overlapping one."""
     big = torch.tensor([[100.0, 200.0, 140.0, 240.0, 0.8]])

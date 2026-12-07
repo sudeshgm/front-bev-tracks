@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -242,6 +243,25 @@ def clip_source(module, clip, camera):
     return module.open_frames(clip.get("video"), clip.get("frames"), camera, int(clip.get("repeat", 1)))
 
 
+
+def try_variant(record, tag, fn):
+    """Run fn and return its value. On failure, store the error and return None.
+
+    One bad approximate path (the T4 run died in G_gpu_decode) must not kill
+    the rest of the clip or the remaining clips.
+    """
+    try:
+        return fn()
+    except Exception as error:
+        record[f"{tag}_error"] = {
+            "type": type(error).__name__,
+            "message": str(error),
+            "trace": traceback.format_exc(),
+        }
+        print(f"ERROR {tag}: {type(error).__name__}: {error}", flush=True)
+        return None
+
+
 def timed(fn):
     start = time.perf_counter()
     value = fn()
@@ -368,147 +388,213 @@ def main(argv=None):
         r = {"frames": len(samples)}
         report["clips"][name] = r
 
+        def run(tag, fn):
+            return try_variant(r, tag, fn)
+
         # A: old infer, exactly the old code (loads its own model on the CPU, as before).
         if args.device == "cpu":
-            _, t = timed(lambda: old.infer(clip_source(old, clip, camera), args.weights, samples, camera, work / "A.npz"))
+            out = run("old_infer", lambda: timed(lambda: old.infer(clip_source(old, clip, camera), args.weights, samples, camera, work / "A.npz")))
         else:
             # Old GPU behaviour (what or-motionlens-2d's _OnGpu does, per the user's description):
             # model on the GPU, every output copied back as float, old CPU decode and threshold.
-            _, t = timed(lambda: old_gpu_infer(old, model, clip, camera, samples, work / "A.npz", args.device, sync))
-        r["time_old_infer_s"] = t
-        add("old_infer", t)
+            out = run("old_infer", lambda: timed(lambda: old_gpu_infer(old, model, clip, camera, samples, work / "A.npz", args.device, sync)))
+        if out is not None:
+            _, t = out
+            r["time_old_infer_s"] = t
+            add("old_infer", t)
         if args.device != "cpu":
             # Control: is the old GPU path itself run-to-run deterministic on this GPU?
-            old_gpu_infer(old, model, clip, camera, samples, work / "A2.npz", args.device, sync)
-            r["A2_old_rerun_vs_old"] = compare_yolo_exact(work / "A.npz", work / "A2.npz", camera)
+            if run("A2_old_rerun", lambda: old_gpu_infer(old, model, clip, camera, samples, work / "A2.npz", args.device, sync)) is not None and (work / "A.npz").exists():
+                r["A2_old_rerun_vs_old"] = compare_yolo_exact(work / "A.npz", work / "A2.npz", camera)
 
         # B: new default path (prefetch, vectorised NMS, GPU-resident outputs on a GPU).
-        _, t = timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B.npz",
-                                       device=args.device, model=model))
-        r["time_new_infer_s"] = t
-        add("new_infer", t)
-        r["B_default_vs_old"] = compare_yolo_exact(work / "A.npz", work / "B.npz", camera)
-        _, t = timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B0.npz",
-                                       device=args.device, model=model, prefetch=False))
-        r["time_new_infer_no_prefetch_s"] = t
-        add("new_infer_no_prefetch", t)
-        r["B0_no_prefetch_vs_old"] = compare_yolo_exact(work / "A.npz", work / "B0.npz", camera)
-        _, t = timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B1.npz",
-                                       device=args.device, model=model, prefetch=False, legacy_decode=True))
-        r["time_new_infer_legacy_decode_no_prefetch_s"] = t
-        add("new_infer_legacy_decode_no_prefetch", t)
+        out = run("B_default", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B.npz",
+                                       device=args.device, model=model)))
+        if out is not None:
+            _, t = out
+            r["time_new_infer_s"] = t
+            add("new_infer", t)
+            if (work / "A.npz").exists():
+                r["B_default_vs_old"] = compare_yolo_exact(work / "A.npz", work / "B.npz", camera)
+        out = run("B0_no_prefetch", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B0.npz",
+                                       device=args.device, model=model, prefetch=False)))
+        if out is not None:
+            _, t = out
+            r["time_new_infer_no_prefetch_s"] = t
+            add("new_infer_no_prefetch", t)
+            if (work / "A.npz").exists():
+                r["B0_no_prefetch_vs_old"] = compare_yolo_exact(work / "A.npz", work / "B0.npz", camera)
+        out = run("B1_legacy_decode", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B1.npz",
+                                       device=args.device, model=model, prefetch=False, legacy_decode=True)))
+        if out is not None:
+            _, t = out
+            r["time_new_infer_legacy_decode_no_prefetch_s"] = t
+            add("new_infer_legacy_decode_no_prefetch", t)
 
         # D: lane band in the cache, polylines on read (item 5).
-        _, t = timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "D.npz",
-                                       device=args.device, model=model, lane_store="band"))
-        r["time_new_infer_band_s"] = t
-        add("new_infer_band", t)
-        r["D_band_vs_old"] = compare_yolo_exact(work / "A.npz", work / "D.npz", camera)
-        with np.load(work / "D.npz", allow_pickle=True) as data:
-            _, t = timed(lambda: new.cache_lanes(data, camera))
-        r["time_cpu_job_polylines_from_band_s"] = t
-        r["cache_bytes"] = {k: os.path.getsize(work / f"{k}.npz") for k in ("A", "D")}
+        out = run("D_band", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "D.npz",
+                                       device=args.device, model=model, lane_store="band")))
+        if out is not None:
+            _, t = out
+            r["time_new_infer_band_s"] = t
+            add("new_infer_band", t)
+            if (work / "A.npz").exists():
+                r["D_band_vs_old"] = compare_yolo_exact(work / "A.npz", work / "D.npz", camera)
+            if (work / "D.npz").exists():
+                with np.load(work / "D.npz", allow_pickle=True) as data:
+                    _, t = timed(lambda: new.cache_lanes(data, camera))
+                r["time_cpu_job_polylines_from_band_s"] = t
+        r["cache_bytes"] = {k: os.path.getsize(work / f"{k}.npz") for k in ("A", "D") if (work / f"{k}.npz").exists()}
 
-        r["decode_micro"] = decode_micro(clip, model, args.device)
-        for key in ("old_decode_ms", "new_decode_ms", "lane_polylines_ms"):
-            add("decode_" + key, r["decode_micro"][key] * r["decode_micro"]["frames"] / 1000)
+        micro = run("decode_micro", lambda: decode_micro(clip, model, args.device))
+        if micro is not None:
+            r["decode_micro"] = micro
+            for key in ("old_decode_ms", "new_decode_ms", "lane_polylines_ms"):
+                add("decode_" + key, micro[key] * micro["frames"] / 1000)
 
         if "handoff" not in skip:
-            h = png_vs_npy(clip, args.work)
-            r["handoff"] = h
-            for frames_key, tag in (("png_dir", "E_png"), ("npy_dir", "E_npy_dir"), ("npy_stack", "E_npy_stack")):
-                fclip = dict(clip, frames=h[frames_key], video=None)
-                new.infer(clip_source(new, fclip, camera), args.weights, samples, camera, work / f"{tag}.npz",
-                          device=args.device, model=model)
-                r[f"{tag}_vs_old"] = compare_yolo_exact(work / "A.npz", work / f"{tag}.npz", camera)
+            h = run("handoff", lambda: png_vs_npy(clip, args.work))
+            if h is not None:
+                r["handoff"] = h
+                for frames_key, tag in (("png_dir", "E_png"), ("npy_dir", "E_npy_dir"), ("npy_stack", "E_npy_stack")):
+                    fclip = dict(clip, frames=h[frames_key], video=None)
+                    if run(tag, lambda fclip=fclip, tag=tag: new.infer(clip_source(new, fclip, camera), args.weights, samples, camera, work / f"{tag}.npz",
+                              device=args.device, model=model)) is not None and (work / "A.npz").exists():
+                        r[f"{tag}_vs_old"] = compare_yolo_exact(work / "A.npz", work / f"{tag}.npz", camera)
 
         if "approx" not in skip:
             for b in [int(x) for x in args.yolo_batches.split(",") if x]:
-                sync()
-                _, t = timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
-                                                work / f"G_b{b}.npz", device=args.device, model=model, batch=b,
-                                                lane_store="band"), sync()))
-                r[f"time_yolo_batch{b}_s"] = t
-                add(f"yolo_batch{b}", t)
-                r[f"G_batch{b}_vs_band"] = compare_yolo_approx(work / "D.npz", work / f"G_b{b}.npz", camera)
+                def _batch(b=b):
+                    sync()
+                    return timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
+                                                    work / f"G_b{b}.npz", device=args.device, model=model, batch=b,
+                                                    lane_store="band"), sync()))
+                out = run(f"G_batch{b}", _batch)
+                if out is not None:
+                    _, t = out
+                    r[f"time_yolo_batch{b}_s"] = t
+                    add(f"yolo_batch{b}", t)
+                    if (work / "D.npz").exists():
+                        r[f"G_batch{b}_vs_band"] = compare_yolo_approx(work / "D.npz", work / f"G_b{b}.npz", camera)
             for tag, kw in (("G_gpu_letterbox", {"gpu_letterbox": True}), ("G_gpu_decode", {"gpu_decode": True})):
                 if tag == "G_gpu_decode" and not cuda:
                     r[tag] = "skipped: identical to the default on the CPU (only differs on a GPU)"
                     continue
-                _, t = timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
-                                                work / f"{tag}.npz", device=args.device, model=model,
-                                                lane_store="band", **kw), sync()))
-                r[f"time_{tag}_s"] = t
-                add(tag, t)
-                r[f"{tag}_vs_band"] = compare_yolo_approx(work / "D.npz", work / f"{tag}.npz", camera)
-            r["tracks_vehicle_batch16"] = compare_tracks(
-                vehicle_tracks(new, clip, work / "D.npz")[0], vehicle_tracks(new, clip, work / "G_b16.npz")[0]) \
-                if (work / "G_b16.npz").exists() else None
+
+                def _approx(tag=tag, kw=kw):
+                    return timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
+                                                    work / f"{tag}.npz", device=args.device, model=model,
+                                                    lane_store="band", **kw), sync()))
+                out = run(tag, _approx)
+                if out is not None:
+                    _, t = out
+                    r[f"time_{tag}_s"] = t
+                    add(tag, t)
+                    if (work / "D.npz").exists():
+                        r[f"{tag}_vs_band"] = compare_yolo_approx(work / "D.npz", work / f"{tag}.npz", camera)
+            if (work / "D.npz").exists() and (work / "G_b16.npz").exists():
+                r["tracks_vehicle_batch16"] = run("tracks_vehicle_batch16", lambda: compare_tracks(
+                    vehicle_tracks(new, clip, work / "D.npz")[0], vehicle_tracks(new, clip, work / "G_b16.npz")[0]))
 
         # Tracks from the exact caches: old code on old cache vs new code on new caches.
-        ref_tracks, ref_lanes = vehicle_tracks(old, clip, work / "A.npz")
-        for tag in ("B", "D"):
-            tr, ln = vehicle_tracks(new, clip, work / f"{tag}.npz")
-            r[f"tracks_vehicle_{tag}"] = compare_tracks(ref_tracks, tr)
-            r[f"lane_curves_{tag}_identical"] = json.dumps(_clean(ref_lanes)) == json.dumps(_clean(ln))
+        if (work / "A.npz").exists():
+            ref = run("tracks_ref", lambda: vehicle_tracks(old, clip, work / "A.npz"))
+            if ref is not None:
+                ref_tracks, ref_lanes = ref
+                for tag in ("B", "D"):
+                    if not (work / f"{tag}.npz").exists():
+                        continue
+                    got = run(f"tracks_vehicle_{tag}", lambda tag=tag: vehicle_tracks(new, clip, work / f"{tag}.npz"))
+                    if got is not None:
+                        tr, ln = got
+                        r[f"tracks_vehicle_{tag}"] = compare_tracks(ref_tracks, tr)
+                        r[f"lane_curves_{tag}_identical"] = json.dumps(_clean(ref_lanes)) == json.dumps(_clean(ln))
 
         if name in rf_names:
             rf_dev = args.device
             if rf_model is None:
-                rf_model = new_rf.load_model(None, rf_dev)
-            # Old: second decode pass of the clip, one frame per call, old run_clip.
-            def old_rf_pass():
-                src = clip_source(old, clip, camera)
-                frames = new.iter_frames(lambda: old.read_frame(src))
-                old_rf.run_clip(rf_model, frames, work / "A_rfdetr.npz")
-                sync()
-            _, t = timed(old_rf_pass)
-            r["time_old_rfdetr_pass_s"] = t
-            add("old_rfdetr_pass", t)
-            _, t = timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
-                                            work / "H.npz", device=args.device, model=model,
-                                            rf_job={"model": rf_model, "cache": work / "H_rfdetr.npz", "batch": 1}),
-                                  sync()))
-            r["time_new_single_decode_both_models_s"] = t
-            add("new_single_decode_both", t)
-            r["H_single_decode_yolo_vs_old"] = compare_yolo_exact(work / "A.npz", work / "H.npz", camera)
-            r["H_single_decode_rf_vs_old"] = compare_rf(work / "A_rfdetr.npz", work / "H_rfdetr.npz", exact=True)
-            v_old, o_old = label_tracks(old, clip, work / "A.npz", work / "A_rfdetr.npz")
-            v_new, o_new = label_tracks(new, clip, work / "H.npz", work / "H_rfdetr.npz")
-            r["tracks_label_vehicles_H"] = compare_tracks(v_old, v_new)
-            r["tracks_label_vru_H"] = compare_tracks(o_old, o_new)
-            v_band, o_band = label_tracks(new, clip, work / "D.npz", work / "H_rfdetr.npz")
-            r["tracks_label_vru_band"] = compare_tracks(o_old, o_band)
-            if name in rf_approx and "rfapprox" not in skip:
-                variants = [("I_rf_batch", {"batch": args.rfdetr_batch}, {}),
-                            ("I_rf_export", {"batch": 1}, {"optimize": "export"})]
-                if "compile" not in skip:
-                    variants.append(("I_rf_compile", {"batch": 1}, {"optimize": "compile"}))
-                if cuda:
-                    variants.append(("I_rf_tf32", {"batch": 1}, {"tf32": True}))
-                for tag, run_kw, load_kw in variants:
-                    try:
-                        m = rf_model if not load_kw else new_rf.load_model(None, rf_dev, **load_kw)
-                        src = clip_source(new, clip, camera)
-                        frames = new.iter_frames(lambda: new.read_frame(src))
-                        _, t = timed(lambda: (new_rf.run_clip(m, frames, work / f"{tag}.npz", **run_kw), sync()))
-                        r[f"time_{tag}_s"] = t
-                        add(tag, t)
-                        r[f"{tag}_vs_old"] = compare_rf(work / "A_rfdetr.npz", work / f"{tag}.npz", exact=False)
-                        _v, o = label_tracks(new, clip, work / "B.npz", work / f"{tag}.npz")
-                        r[f"tracks_label_vru_{tag}"] = compare_tracks(o_old, o)
-                    except Exception as error:  # report, keep going
-                        r[f"{tag}_error"] = repr(error)
-                    finally:
-                        if load_kw and cuda:
-                            import torch as _t
-
-                            _t.backends.cuda.matmul.allow_tf32 = False
-                            _t.backends.cudnn.allow_tf32 = False
+                rf_model = run("rf_load_model", lambda: new_rf.load_model(None, rf_dev))
+            if rf_model is not None:
+                def old_rf_pass():
+                    src = clip_source(old, clip, camera)
+                    frames = new.iter_frames(lambda: old.read_frame(src))
+                    old_rf.run_clip(rf_model, frames, work / "A_rfdetr.npz")
+                    sync()
+                out = run("old_rfdetr_pass", lambda: timed(old_rf_pass))
+                if out is not None:
+                    _, t = out
+                    r["time_old_rfdetr_pass_s"] = t
+                    add("old_rfdetr_pass", t)
+                out = run("H_single_decode", lambda: timed(lambda: (new.infer(clip_source(new, clip, camera), args.weights, samples, camera,
+                                                work / "H.npz", device=args.device, model=model,
+                                                rf_job={"model": rf_model, "cache": work / "H_rfdetr.npz", "batch": 1}),
+                                      sync())))
+                if out is not None:
+                    _, t = out
+                    r["time_new_single_decode_both_models_s"] = t
+                    add("new_single_decode_both", t)
+                    if (work / "A.npz").exists() and (work / "H.npz").exists():
+                        r["H_single_decode_yolo_vs_old"] = compare_yolo_exact(work / "A.npz", work / "H.npz", camera)
+                    if (work / "A_rfdetr.npz").exists() and (work / "H_rfdetr.npz").exists():
+                        r["H_single_decode_rf_vs_old"] = compare_rf(work / "A_rfdetr.npz", work / "H_rfdetr.npz", exact=True)
+                    if (work / "A.npz").exists() and (work / "A_rfdetr.npz").exists() and (work / "H.npz").exists() and (work / "H_rfdetr.npz").exists():
+                        tracks = run("tracks_label_H", lambda: (
+                            label_tracks(old, clip, work / "A.npz", work / "A_rfdetr.npz"),
+                            label_tracks(new, clip, work / "H.npz", work / "H_rfdetr.npz"),
+                        ))
+                        if tracks is not None:
+                            (v_old, o_old), (v_new, o_new) = tracks
+                            r["tracks_label_vehicles_H"] = compare_tracks(v_old, v_new)
+                            r["tracks_label_vru_H"] = compare_tracks(o_old, o_new)
+                            if (work / "D.npz").exists():
+                                band = run("tracks_label_vru_band", lambda: label_tracks(new, clip, work / "D.npz", work / "H_rfdetr.npz"))
+                                if band is not None:
+                                    _v, o_band = band
+                                    r["tracks_label_vru_band"] = compare_tracks(o_old, o_band)
+                if name in rf_approx and "rfapprox" not in skip:
+                    variants = [("I_rf_batch", {"batch": args.rfdetr_batch}, {}),
+                                ("I_rf_export", {"batch": 1}, {"optimize": "export"})]
+                    if "compile" not in skip:
+                        variants.append(("I_rf_compile", {"batch": 1}, {"optimize": "compile"}))
+                    if cuda:
+                        variants.append(("I_rf_tf32", {"batch": 1}, {"tf32": True}))
+                    o_old_ref = None
+                    if (work / "A.npz").exists() and (work / "A_rfdetr.npz").exists():
+                        loaded = run("tracks_label_old_for_I", lambda: label_tracks(old, clip, work / "A.npz", work / "A_rfdetr.npz"))
+                        if loaded is not None:
+                            o_old_ref = loaded[1]
+                    for tag, run_kw, load_kw in variants:
+                        def _rf_var(tag=tag, run_kw=run_kw, load_kw=load_kw):
+                            m = rf_model if not load_kw else new_rf.load_model(None, rf_dev, **load_kw)
+                            src = clip_source(new, clip, camera)
+                            frames = new.iter_frames(lambda: new.read_frame(src))
+                            _, t = timed(lambda: (new_rf.run_clip(m, frames, work / f"{tag}.npz", **run_kw), sync()))
+                            return t
+                        try:
+                            t = run(tag, _rf_var)
+                            if t is not None:
+                                r[f"time_{tag}_s"] = t
+                                add(tag, t)
+                                if (work / "A_rfdetr.npz").exists() and (work / f"{tag}.npz").exists():
+                                    r[f"{tag}_vs_old"] = compare_rf(work / "A_rfdetr.npz", work / f"{tag}.npz", exact=False)
+                                if o_old_ref is not None and (work / "B.npz").exists() and (work / f"{tag}.npz").exists():
+                                    o = run(f"tracks_label_vru_{tag}", lambda tag=tag: label_tracks(new, clip, work / "B.npz", work / f"{tag}.npz")[1])
+                                    if o is not None:
+                                        r[f"tracks_label_vru_{tag}"] = compare_tracks(o_old_ref, o)
+                        finally:
+                            if load_kw and cuda:
+                                import torch as _t
+                                _t.backends.cuda.matmul.allow_tf32 = False
+                                _t.backends.cudnn.allow_tf32 = False
         save()
 
     if "server" not in skip:
-        report["server"] = run_server_check(args, clips, report)
+        try:
+            report["server"] = run_server_check(args, clips, report)
+        except Exception as error:
+            report["server"] = {"error": {"type": type(error).__name__, "message": str(error),
+                                          "trace": traceback.format_exc()}, "identical": False}
+            print(f"ERROR server: {type(error).__name__}: {error}", flush=True)
     save()
     print(json.dumps(summary(report), indent=1))
     return 0 if summary(report)["all_exact_identical"] else 1
@@ -600,10 +686,18 @@ def summary(report):
             row[key] = r[key]
             ok &= r[key]
         rows[name] = row
+    errors = {name: {k: v for k, v in r.items() if k.endswith("_error")}
+              for name, r in report["clips"].items()}
+    errors = {k: v for k, v in errors.items() if v}
+    if errors:
+        ok = False
     if "server" in report:
-        ok &= report["server"]["identical"]
+        if "error" in report["server"]:
+            ok = False
+        else:
+            ok &= report["server"]["identical"]
     return {"all_exact_identical": bool(ok), "server_identical": report.get("server", {}).get("identical"),
-            "per_clip": rows}
+            "errors": errors, "per_clip": rows}
 
 
 if __name__ == "__main__":

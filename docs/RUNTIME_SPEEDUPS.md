@@ -30,6 +30,11 @@ Items 1, 3, 8 and 9 as they apply to `infer_yolopv2.py`, `run_split.py` and
 `rfdetr_server.py` are notes only: see `docs/OR_MOTIONLENS_2D_PATCHES.md`.
 Nothing in that file is a line-for-line patch; those files were never seen.
 
+`--yolo-gpu-decode` builds the xy grid (cached per device and shape) and moves
+anchors onto `pred.device`. The first T4 run at 47f0fa7 crashed because
+`torch.arange` for the grid stayed on the CPU while the heads were on CUDA.
+`regress_speedups.py` records a failed variant and continues.
+
 ## Flags
 
 Exact:

@@ -126,6 +126,35 @@ def load_motion(path):
     return samples, integrate_ego(samples), float(np.median(steps))
 
 
+_GRID = {}
+
+
+def _detection_grid(ny, nx, device, dtype):
+    """(1, ny, nx, 2) xy grid on device, cached per (device, shape, dtype).
+
+    Built where the detection heads live. A CPU arange plus a CUDA head
+    (``--yolo-gpu-decode``) raises "cuda:0 and cpu" on the centre add.
+    Integer cell indices 0..nx-1 are exact in float32, so this matches the
+    old int64 arange then .float() grid bit for bit.
+    """
+    key = (int(ny), int(nx), torch.device(device), dtype)
+    grid = _GRID.get(key)
+    if grid is None:
+        gy, gx = torch.meshgrid(
+            torch.arange(ny, device=device, dtype=dtype),
+            torch.arange(nx, device=device, dtype=dtype),
+            indexing="ij",
+        )
+        grid = torch.stack((gx, gy), -1).view(1, ny, nx, 2)
+        _GRID[key] = grid
+    return grid
+
+
+def _align(tensor, ref):
+    """Same device and dtype as ref, no copy when already there."""
+    return tensor.to(device=ref.device, dtype=ref.dtype)
+
+
 def _candidates(pred, conf):
     """Boxes above conf, in model pixels, [x1, y1, x2, y2, score] per row (float32).
 
@@ -143,9 +172,8 @@ def _candidates(pred, conf):
     for index, feat in enumerate(feats):
         _, _, ny, nx = feat.shape
         scores = feat.view(1, 3, 85, ny, nx).permute(0, 1, 3, 4, 2).sigmoid()[0]
-        anchor = anchors[index].view(3, 1, 1, 2)
-        gy, gx = torch.meshgrid(torch.arange(ny), torch.arange(nx), indexing="ij")
-        grid = torch.stack((gx, gy), -1).float().view(1, ny, nx, 2)
+        anchor = _align(anchors[index], scores).view(3, 1, 1, 2)
+        grid = _detection_grid(ny, nx, scores.device, scores.dtype)
         center = (scores[..., 0:2] * 2 - 0.5 + grid) * strides[index]
         size = (scores[..., 2:4] * 2) ** 2 * anchor
         score, _kind = scores[..., 5:].max(-1)
@@ -177,31 +205,14 @@ def decode_boxes(pred, camera, conf=0.4):
 
 
 def decode_boxes_reference(pred, camera, conf=0.4):
-    """The original per-box Python NMS loop. Kept for the regression check."""
-    feats, anchors = pred
-    strides = [8, 16, 32]
-    candidates = []
-    for index, feat in enumerate(feats):
-        _, _, ny, nx = feat.shape
-        scores = feat.view(1, 3, 85, ny, nx).permute(0, 1, 3, 4, 2).sigmoid()[0]
-        anchor = anchors[index].view(3, 1, 1, 2)
-        gy, gx = torch.meshgrid(torch.arange(ny), torch.arange(nx), indexing="ij")
-        grid = torch.stack((gx, gy), -1).float().view(1, ny, nx, 2)
-        center = (scores[..., 0:2] * 2 - 0.5 + grid) * strides[index]
-        size = (scores[..., 2:4] * 2) ** 2 * anchor
-        score, _kind = scores[..., 5:].max(-1)
-        score = score * scores[..., 4]
-        keep = score > conf
-        if keep.any():
-            candidates.append(
-                torch.cat(
-                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep].unsqueeze(1)],
-                    1,
-                )
-            )
-    if not candidates:
+    """The original per-box Python NMS loop. Kept for the regression check.
+
+    Candidates come from _candidates (same arithmetic, including the device
+    of the heads), then the old visiting-order loop.
+    """
+    boxes = _candidates(pred, conf)
+    if boxes is None:
         return []
-    boxes = torch.cat(candidates).detach()
     order = boxes[:, 4].argsort(descending=True)
     kept = []
     drawn = []
@@ -741,7 +752,7 @@ def _decode_from_candidates(boxes, camera):
         return []
     import torchvision
 
-    rank = -torch.arange(len(survivors), dtype=torch.float64)
+    rank = -torch.arange(len(survivors), dtype=torch.float64, device="cpu")
     keep = torchvision.ops.nms(torch.from_numpy(ordered[survivors, :4].copy()), rank, 0.45)
     chosen = np.sort(survivors[keep.numpy()])
     return list(zip(p1x[chosen].tolist(), p1y[chosen].tolist(), p2x[chosen].tolist(), p2y[chosen].tolist(),
