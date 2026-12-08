@@ -49,12 +49,15 @@ def claim(spool):
     return None
 
 
+args_prefetch = [False]   # set by main(): --prefetch
+
+
 def open_job(path, prefetch_depth):
     job = json.loads(path.read_text())
     camera = ov.CylinderCamera.load(job["camera"])
     samples, _poses, _dt = ov.load_motion(job["motion"])
     source = ov.open_frames(job.get("video"), job.get("frames"), camera, int(job.get("repeat", 1)))
-    reader = ov.Prefetcher(source, depth=prefetch_depth) if prefetch_depth > 0 else None
+    reader = ov.Prefetcher(source, depth=prefetch_depth) if prefetch_depth > 0 and args_prefetch[0] else None
     return {"path": path, "job": job, "camera": camera, "samples": samples, "source": source, "reader": reader}
 
 
@@ -68,7 +71,7 @@ def run_job(state, args, model, rf_model):
         state["source"], args.weights, state["samples"], state["camera"], Path(job["cache"]),
         device=args.device, batch=args.yolo_batch, gpu_letterbox=args.yolo_gpu_letterbox,
         gpu_decode=args.yolo_gpu_decode, lane_store=job.get("lane_store", args.lane_store),
-        prefetch=state["reader"] is None and args.prefetch_depth > 0, rf_job=rf_job, model=model,
+        prefetch=False, rf_job=rf_job, model=model, fast_nms=args.yolo_nms or args.speedups == "safe",
         reader=state["reader"], cold_first_call=args.match_cold_first_frame,
     )
 
@@ -98,10 +101,21 @@ def main(argv=None):
     parser.add_argument("--match-cold-first-frame", action="store_true",
                         help="Run frame 0 of every job unoptimised, like the first call of a fresh process (the old "
                              "one-process-per-split path). Off by default; see cold_warm_probe in regress_speedups.py.")
-    parser.add_argument("--prefetch-depth", type=int, default=64, help="Frames decoded ahead (0: no prefetch).")
+    parser.add_argument("--prefetch", action="store_true", help="EXACT speedup (item 9): decode the next job's frames ahead in a thread. Off by default.")
+    parser.add_argument("--prefetch-depth", type=int, default=64, help="Frames decoded ahead when --prefetch is set.")
+    parser.add_argument("--yolo-nms", action="store_true", help="EXACT speedup (item 2): vectorised NMS. Default: the old per-box NMS loop.")
+    parser.add_argument("--speedups", choices=("none", "safe"), default="none",
+                        help="safe: switch on --yolo-nms and --lane-store band together. Default none.")
+    parser.add_argument("--cold-first-call", action="store_true",
+                        help="Same as --match-cold-first-frame (frame 0 of every job unoptimised). Off by default.")
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--once", action="store_true", help="Exit when the queue is empty.")
     args = parser.parse_args(argv)
+    args_prefetch[0] = args.prefetch
+    if args.cold_first_call:
+        args.match_cold_first_frame = True
+    if args.speedups == "safe" and args.lane_store == "polylines":
+        args.lane_store = "band"
     for folder in ("incoming", "running", "done", "failed"):
         (args.spool / folder).mkdir(parents=True, exist_ok=True)
 

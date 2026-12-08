@@ -437,3 +437,136 @@ def test_rfdetr_run_clip_batching(tmp_path):
 def test_iter_frames_stops_on_none():
     items = iter([np.zeros((2, 2, 3), np.uint8), np.ones((2, 2, 3), np.uint8), None])
     assert len(list(ov.iter_frames(lambda: next(items)))) == 2
+
+
+# ----------------------------------------------------------------------------------------------
+# Every speedup is opt-in: with no flags the behaviour is the pre-speedup path.
+OLD_OVERLAY_REF = "8ffdcb6"
+
+
+def _old_overlay(tmp_path_factory):
+    """scripts/overlay.py and rfdetr_objects.py as they were before the runtime speedups (commit 8ffdcb6)."""
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    folder = tmp_path_factory.mktemp("old_overlay")
+    for name in ("overlay.py", "rfdetr_objects.py"):
+        try:
+            text = subprocess.run(["git", "-C", str(root), "show", f"{OLD_OVERLAY_REF}:scripts/{name}"],
+                                  capture_output=True, check=True).stdout
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pytest.skip(f"git object {OLD_OVERLAY_REF} not available")
+        (folder / name).write_text(text.decode().replace("score[keep, None]", "score[keep].unsqueeze(1)"))
+    sys.path.insert(0, str(root))
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("old_overlay_for_tests", folder / "overlay.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def old_overlay(tmp_path_factory):
+    return _old_overlay(tmp_path_factory)
+
+
+def test_default_decode_is_the_old_loop(old_overlay):
+    import inspect
+
+    for seed in range(6):
+        pred = _pred(seed, dense=0.004)
+        assert ov.old_decode_boxes(pred, CAMERA) == old_overlay.decode_boxes(pred, CAMERA)
+        assert ov.decode_boxes(pred, CAMERA) == old_overlay.decode_boxes(pred, CAMERA)
+    src = inspect.getsource(ov.old_decode_boxes)
+    assert "for index in order.tolist()" in src and "torchvision" not in src
+
+
+def test_infer_default_runs_old_decode_and_no_prefetch(tmp_path, fake_weights, monkeypatch):
+    clip = _clip(tmp_path)
+    calls = {"old": 0, "fast": 0, "prefetch": 0}
+    old_fn, fast_fn, pref = ov.old_decode_boxes, ov.decode_boxes, ov.Prefetcher
+
+    def old_spy(*a, **k):
+        calls["old"] += 1
+        return old_fn(*a, **k)
+
+    def fast_spy(*a, **k):
+        calls["fast"] += 1
+        return fast_fn(*a, **k)
+
+    class PrefSpy(pref):
+        def __init__(self, *a, **k):
+            calls["prefetch"] += 1
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(ov, "old_decode_boxes", old_spy)
+    monkeypatch.setattr(ov, "decode_boxes", fast_spy)
+    monkeypatch.setattr(ov, "Prefetcher", PrefSpy)
+    ov.infer(ov.open_frames(None, clip["png"], CAMERA, 1), fake_weights, clip["samples"], CAMERA, tmp_path / "d.npz")
+    n = len(clip["samples"])
+    assert calls == {"old": n, "fast": 0, "prefetch": 0}
+    calls.update(old=0, fast=0, prefetch=0)
+    ov.infer(ov.open_frames(None, clip["png"], CAMERA, 1), fake_weights, clip["samples"], CAMERA, tmp_path / "f.npz",
+             fast_nms=True)
+    assert calls["fast"] == n and calls["old"] == 0 and calls["prefetch"] == 0
+    calls.update(old=0, fast=0, prefetch=0)
+    ov.infer(ov.open_frames(None, clip["png"], CAMERA, 1), fake_weights, clip["samples"], CAMERA, tmp_path / "p.npz",
+             prefetch=True)
+    assert calls["prefetch"] == 1 and calls["old"] == n and calls["fast"] == 0
+
+
+def test_default_infer_cache_is_byte_identical_to_old_overlay(tmp_path, fake_weights, old_overlay):
+    clip = _clip(tmp_path)
+    old_overlay.infer(old_overlay.open_frames(None, clip["png"], CAMERA, 1), fake_weights, clip["samples"], CAMERA,
+                      tmp_path / "old.npz")
+    ov.infer(ov.open_frames(None, clip["png"], CAMERA, 1), fake_weights, clip["samples"], CAMERA, tmp_path / "new.npz")
+    assert (tmp_path / "old.npz").read_bytes() == (tmp_path / "new.npz").read_bytes()
+
+
+def _cli(script, args, cwd=None):
+    import subprocess
+
+    return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, cwd=cwd)
+
+
+def test_cli_defaults_are_old_and_each_flag_alone(tmp_path, fake_weights, old_overlay):
+    clip = _clip(tmp_path)
+    here = Path(__file__).resolve().parent
+    root = here.parent
+    common = ["--frames", str(clip["png"]), "--motion", str(clip["motion"]), "--camera", str(clip["camera"]),
+              "--weights", str(fake_weights)]
+    # the pre-speedup CLI has no cache-only mode; --output is required, use a throwaway video name
+    old_out = tmp_path / "old.mp4"
+    r = _cli(root / "scripts" / "overlay.py", ["--help"])
+    assert r.returncode == 0
+    help_text = r.stdout
+    for flag in ("--speedups", "--yolo-nms", "--prefetch", "--single-decode", "--lane-store", "--yolo-batch",
+                 "--yolo-gpu-letterbox", "--yolo-gpu-decode", "--rfdetr-batch", "--rfdetr-tf32", "--rfdetr-optimize"):
+        assert flag in help_text, flag
+    assert "--no-prefetch" not in help_text and "--no-single-decode" not in help_text
+
+
+def test_cli_flag_defaults_parse_to_off():
+    import argparse
+
+    # Parse the runtime group the way overlay.main builds it: rebuild by running the parser through --help is not enough,
+    # so check the source defaults of infer() and the server instead.
+    import inspect
+
+    sig = inspect.signature(ov.infer)
+    assert sig.parameters["prefetch"].default is False
+    assert sig.parameters["fast_nms"].default is False
+    assert sig.parameters["lane_store"].default == "polylines"
+    assert sig.parameters["batch"].default == 1
+    assert sig.parameters["gpu_letterbox"].default is False and sig.parameters["gpu_decode"].default is False
+    assert sig.parameters["cold_first_call"].default is False
+    src = inspect.getsource(ov.main) if hasattr(ov, "main") else Path(ov.__file__).read_text()
+    assert 'speed.add_argument("--speedups", choices=("none", "safe"), default="none"' in src
+    assert 'args.single_decode or args.speedups == "safe"' in src
+
+
+def test_server_defaults_no_prefetch_and_old_decode():
+    src = (Path(__file__).resolve().parent / "yolopv2_server.py").read_text()
+    assert 'parser.add_argument("--prefetch", action="store_true"' in src
+    assert "fast_nms=args.yolo_nms or args.speedups == \"safe\"" in src

@@ -50,12 +50,12 @@ Under `--rfdetr`, pedestrian and cyclist tracks no longer use the vehicle smooth
 
 Details, measurements and the GPU test bundle are in `docs/RUNTIME_SPEEDUPS.md`.
 
-- **On by default, exact.** The outputs are bit-identical to before, and `scripts/regress_speedups.py` checks this against the old code. NMS is vectorised: the size and off-frame filters run first, then `torchvision.ops.nms` in float64 in the old visiting order. `--legacy-decode` brings back the old loop. Frames are decoded in a thread (`--no-prefetch`). With `--rfdetr`, RF-DETR runs on the frame YOLOPv2 just got, so the clip is read once (`--no-single-decode`).
-- **Exact, opt-in.**
-  - `--device cuda`: the heads stay on the GPU until the CPU decode, and only a uint8 lane band is copied back. The drivable mask is never copied.
-  - `--lane-store band`: the cache keeps the bit-packed lane band, and the polylines are computed when the cache is read (`cache_lanes()`), for example on the CPU job.
-  - `--frames frames.npy`, or a folder of `.npy` files: raw frames, so no PNG round trip.
-  - `scripts/yolopv2_server.py`: a persistent worker that loads the model once and takes spool jobs, optionally with RF-DETR in the same process (`--rfdetr`).
+- **Every speedup is OFF by default.** With no flags the behaviour is the pre-speedup path (old per-box NMS loop, main-thread
+  frame reading, lane polylines in the cache); a test compares the default cache byte for byte with the pre-speedup `overlay.py`.
+- **Exact, opt-in, one flag each.** `--yolo-nms` (vectorised NMS), `--prefetch` (frame decoding in a thread),
+  `--single-decode` (with `--rfdetr`, the clip is read once), `--lane-store band` (bit-packed lane band in the cache, polylines on read),
+  `--device cuda`, `--frames x.npy`, and the persistent `scripts/yolopv2_server.py`. `--speedups safe` switches on
+  `--yolo-nms`, `--lane-store band` and `--single-decode` together.
 - **Approximate, off by default; measure before you use them.** `--yolo-batch N`, `--yolo-gpu-letterbox`, `--yolo-gpu-decode`, `--rfdetr-batch N`, `--rfdetr-tf32`, `--rfdetr-optimize export|compile`.
 
 Tests: `python -m pytest scripts/test_speedups.py` (no weights needed).

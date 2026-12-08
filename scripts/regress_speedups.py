@@ -492,7 +492,7 @@ def main(argv=None):
                         work / "Bc.npz", device=args.device, model=model, cold_first_call=True), True)[1]):
                     r["B_cold_first_call_vs_A_cold"] = compare_yolo_exact(work / "A_cold.npz", work / "Bc.npz", camera)
 
-        # B: new default path (prefetch, vectorised NMS, GPU-resident outputs on a GPU).
+        # B: new default path = pre-speedup path (no prefetch, old NMS loop; heads copied back before the decode).
         out = run("B_default", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "B.npz",
                                        device=args.device, model=model)))
         if out is not None:
@@ -515,6 +515,20 @@ def main(argv=None):
             _, t = out
             r["time_new_infer_legacy_decode_no_prefetch_s"] = t
             add("new_infer_legacy_decode_no_prefetch", t)
+
+        # Speedups are opt-in now: B_default above is the new default = the pre-speedup path. Each exact speedup
+        # is also run on its own, and all of the safe ones together (--speedups safe: vectorised NMS + band).
+        for tag, kw in (("B_prefetch", {"prefetch": True}), ("B_fast_nms", {"fast_nms": True}),
+                        ("S_safe", {"fast_nms": True, "lane_store": "band"})):
+            out = run(tag, lambda kw=kw, tag=tag: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples,
+                                                                          camera, work / f"{tag}.npz", device=args.device,
+                                                                          model=model, **kw)))
+            if out is not None:
+                _, t = out
+                r[f"time_{tag}_s"] = t
+                add(tag, t)
+                if (work / "A.npz").exists() and (work / f"{tag}.npz").exists():
+                    r[f"{tag}_vs_old"] = compare_yolo_exact(work / "A.npz", work / f"{tag}.npz", camera)
 
         # D: lane band in the cache, polylines on read (item 5).
         out = run("D_band", lambda: timed(lambda: new.infer(clip_source(new, clip, camera), args.weights, samples, camera, work / "D.npz",
@@ -754,7 +768,8 @@ def run_server_check(args, clips, report):
 
 
 def summary(report):
-    exact_keys = ("B_default_vs_old", "B0_no_prefetch_vs_old", "D_band_vs_old", "E_png_vs_old", "E_npy_dir_vs_old",
+    exact_keys = ("B_default_vs_old", "B0_no_prefetch_vs_old", "B_prefetch_vs_old", "B_fast_nms_vs_old", "S_safe_vs_old",
+                  "D_band_vs_old", "E_png_vs_old", "E_npy_dir_vs_old",
                   "E_npy_stack_vs_old", "H_single_decode_yolo_vs_old", "H_single_decode_rf_vs_old")
     track_keys = ("tracks_vehicle_B", "tracks_vehicle_D", "tracks_label_vehicles_H", "tracks_label_vru_H",
                   "tracks_label_vru_band")

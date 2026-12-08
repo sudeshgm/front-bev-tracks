@@ -204,6 +204,55 @@ def decode_boxes(pred, camera, conf=0.4):
     return _decode_from_candidates(_candidates(pred, conf), camera)
 
 
+def old_decode_boxes(pred, camera, conf=0.4):
+    """decode_boxes as it was before the speedups (per-box Python NMS loop, score[keep].unsqueeze(1)).
+
+    The default decode of overlay.py. Kept verbatim apart from the unsqueeze (same values; score[keep, None]
+    raises IndexError on torch 2.5.1) so that the default path is the pre-speedup path.
+    """
+    feats, anchors = pred
+    strides = [8, 16, 32]
+    candidates = []
+    for index, feat in enumerate(feats):
+        _, _, ny, nx = feat.shape
+        scores = feat.view(1, 3, 85, ny, nx).permute(0, 1, 3, 4, 2).sigmoid()[0]
+        anchor = anchors[index].view(3, 1, 1, 2)
+        gy, gx = torch.meshgrid(torch.arange(ny), torch.arange(nx), indexing="ij")
+        grid = torch.stack((gx, gy), -1).float().view(1, ny, nx, 2)
+        center = (scores[..., 0:2] * 2 - 0.5 + grid) * strides[index]
+        size = (scores[..., 2:4] * 2) ** 2 * anchor
+        score, _kind = scores[..., 5:].max(-1)
+        score = score * scores[..., 4]
+        keep = score > conf
+        if keep.any():
+            candidates.append(
+                torch.cat(
+                    [center[keep] - size[keep] / 2, center[keep] + size[keep] / 2, score[keep].unsqueeze(1)],
+                    1,
+                )
+            )
+    if not candidates:
+        return []
+    boxes = torch.cat(candidates).detach()
+    order = boxes[:, 4].argsort(descending=True)
+    kept = []
+    drawn = []
+    for index in order.tolist():
+        box = boxes[index]
+        if any(_iou(box, boxes[other]) > 0.45 for other in kept):
+            continue
+        x1, y1, x2, y2, score = box.tolist()
+        if (x2 - x1) * (y2 - y1) < 80:
+            continue
+        p1 = (x1 / MODEL * camera.width, (y1 - PAD_Y) / CONTENT_H * camera.height)
+        p2 = (x2 / MODEL * camera.width, (y2 - PAD_Y) / CONTENT_H * camera.height)
+        if p2[0] < 0 or p1[0] > camera.width or p2[1] < 0 or p1[1] > camera.height:
+            continue
+        kept.append(index)
+        drawn.append((p1[0], p1[1], p2[0], p2[1], score))
+    return drawn
+
+
 def decode_boxes_reference(pred, camera, conf=0.4):
     """The original per-box Python NMS loop. Kept for the regression check.
 
@@ -638,7 +687,7 @@ def iter_frames(reader):
         yield image
 
 
-def frame_reader(source, prefetch=True):
+def frame_reader(source, prefetch=False):
     """A callable returning the next BGR frame or None, optionally prefetching."""
     if prefetch:
         return Prefetcher(source)
@@ -765,12 +814,13 @@ def load_yolopv2(weights, device="cpu"):
 
 def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_code=None, lane_weights=None,
           lane_config="large", prior_boxes=None, device="cpu", batch=1, gpu_letterbox=False, gpu_decode=False,
-          lane_store="polylines", prefetch=True, rf_job=None, model=None, legacy_decode=False, reader=None,
-          cold_first_call=False):
+          lane_store="polylines", prefetch=False, rf_job=None, model=None, legacy_decode=False, reader=None,
+          cold_first_call=False, fast_nms=False):
     """YOLOPv2 boxes and lanes for every motion row -> cache.
 
-    Exact by default: device placement, prefetch, the RF-DETR single-decode
-    pass (rf_job) and --lane-store band give the same numbers as before.
+    Every speedup is OFF by default: prefetch=False, fast_nms=False (the old per-box NMS loop),
+    lane_store="polylines", batch=1, and no rf_job. Exact when switched on (same numbers as the old path):
+    prefetch, fast_nms (--yolo-nms), --lane-store band and the RF-DETR single-decode pass (rf_job).
     batch > 1, gpu_letterbox and gpu_decode are approximate and off by default.
     cold_first_call (off by default, for a model reused across splits): run the
     first forward of this call with torch.jit.optimized_execution(False). A
@@ -834,10 +884,12 @@ def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_
             index = first + i
             mask = lane_maps[i]
             if model is not None and prior_boxes is None:
-                if legacy_decode:
-                    image_boxes = decode_boxes_reference(_heads_to_cpu(preds[i]), camera)
+                if gpu_decode:
+                    image_boxes = _decode(preds[i], camera, True)
+                elif fast_nms:
+                    image_boxes = decode_boxes(_heads_to_cpu(preds[i]), camera)
                 else:
-                    image_boxes = _decode(preds[i], camera, gpu_decode)
+                    image_boxes = old_decode_boxes(_heads_to_cpu(preds[i]), camera)   # default: the pre-speedup loop
                 ego_boxes, ego_scores = [], []
                 for x1, y1, x2, y2, score in image_boxes:
                     point = camera.lift((x1 + x2) / 2, y2)
@@ -882,16 +934,15 @@ def infer(source, weights, samples, camera, cache, lane_backend="yolopv2", lane_
     flush_rf(force=True)
     if len(boxes_out) != len(samples):
         raise SystemExit(f"video gave {len(boxes_out)} frames, motion file has {len(samples)}")
-    arrays = dict(
-        boxes=np.array(boxes_out, dtype=object),
-        scores=np.array(scores_out, dtype=object),
-        edges=np.array(edges_out, dtype=object),
-        lane_space=np.array("image"),
-    )
+    # Same key order as before the speedups (boxes, scores, lanes, edges, lane_space), so the default cache is
+    # byte-identical, not only array-identical. --lane-store band puts lane_band where lanes was.
+    arrays = dict(boxes=np.array(boxes_out, dtype=object), scores=np.array(scores_out, dtype=object))
     if lane_store == "band":
         arrays["lane_band"] = pack_bands(bands_out)
     else:
         arrays["lanes"] = np.array(lanes_out, dtype=object)
+    arrays["edges"] = np.array(edges_out, dtype=object)
+    arrays["lane_space"] = np.array("image")
     np.savez_compressed(cache, **arrays)
     print("cached", len(boxes_out), flush=True)
     if rf_job is not None:
@@ -1338,13 +1389,20 @@ def main():
                              "cycling <= 8 m/s, range^2 noise, outlier gate, stationary hold; qdtrack/vru_motion.py). "
                              "legacy: the vehicle smooth_world, as before. Vehicles always keep smooth_world.")
     speed = parser.add_argument_group("runtime (see docs/RUNTIME_SPEEDUPS.md)")
-    speed.add_argument("--device", default="cpu", help="YOLOPv2 device. On a GPU the heads stay there until decode and "
-                       "only a uint8 lane band is copied back (exact).")
-    speed.add_argument("--no-prefetch", action="store_true", help="Decode frames in the main thread (exact either way).")
-    speed.add_argument("--no-single-decode", action="store_true",
-                       help="With --rfdetr, read the clip a second time for RF-DETR instead of feeding it the frame "
-                            "YOLOPv2 got (exact either way).")
-    speed.add_argument("--lane-store", choices=("polylines", "band"), default="polylines",
+    speed.add_argument("--device", default="cpu", help="YOLOPv2 device. On a GPU the detection heads are copied back to the CPU "
+                       "before the decode, and the lane map is thresholded to a uint8 band on the device.")
+    speed.add_argument("--speedups", choices=("none", "safe"), default="none",
+                       help="safe: switch on the result-identical speedups together (--yolo-nms, --lane-store band, "
+                            "--single-decode). Default none: the pre-speedup behaviour.")
+    speed.add_argument("--yolo-nms", action="store_true",
+                       help="EXACT speedup (item 2): vectorised NMS (filters first, torchvision nms in the old order). "
+                            "Default: the old per-box Python NMS loop.")
+    speed.add_argument("--prefetch", action="store_true",
+                       help="EXACT speedup (item 9): decode the next frames in a thread. Default: main thread.")
+    speed.add_argument("--single-decode", action="store_true",
+                       help="EXACT speedup (item 8): with --rfdetr, feed RF-DETR the frame YOLOPv2 got, so the clip is read "
+                            "once. Default: RF-DETR reads the clip a second time, as before.")
+    speed.add_argument("--lane-store", choices=("polylines", "band"), default=None,
                        help="band: the cache keeps the bit-packed YOLOPv2 lane band and the polylines are computed when "
                             "the cache is read (CPU job). Same polylines.")
     speed.add_argument("--legacy-decode", action="store_true", help="The old per-box Python NMS loop (same boxes).")
@@ -1356,6 +1414,8 @@ def main():
     speed.add_argument("--rfdetr-optimize", choices=("off", "export", "compile"), default="off",
                        help="APPROXIMATE. RF-DETR optimised graph (inference()/optimize_for_inference()).")
     args = parser.parse_args()
+    if args.lane_store is None:
+        args.lane_store = "band" if args.speedups == "safe" else "polylines"
     global VRU_SMOOTHER
     VRU_SMOOTHER = args.vru_smoother
     if args.repeat < 1:
@@ -1395,20 +1455,21 @@ def main():
 
     rf_job = None
     if fresh:
-        if rf_needed and not args.no_single_decode:
+        if rf_needed and (args.single_decode or args.speedups == "safe"):
             rf_job = {"model": rf_model(), "cache": rf_cache, "batch": args.rfdetr_batch}
         infer(
             source, args.weights, samples, camera, cache,
             lane_backend=args.lane_backend, lane_code=args.lane_code, lane_weights=args.lane_weights,
             lane_config=args.lane_config, prior_boxes=prior, device=args.device, batch=args.yolo_batch,
             gpu_letterbox=args.yolo_gpu_letterbox, gpu_decode=args.yolo_gpu_decode, lane_store=args.lane_store,
-            prefetch=not args.no_prefetch, rf_job=rf_job, legacy_decode=args.legacy_decode,
+            prefetch=args.prefetch, rf_job=rf_job, legacy_decode=args.legacy_decode,
+            fast_nms=(args.yolo_nms or args.speedups == "safe") and not args.legacy_decode,
         )
         source = open_frames(args.video, args.frames, camera, args.repeat)
     if args.rfdetr:
         if rf_needed and rf_job is None:
             model = rf_model()
-            frames = iter_frames(frame_reader(source, not args.no_prefetch))
+            frames = iter_frames(frame_reader(source, args.prefetch))
             rf_mod.run_clip(model, frames, rf_cache, batch=args.rfdetr_batch)
             source = open_frames(args.video, args.frames, camera, args.repeat)
         rows, names = rf_mod.load_cache(rf_cache)

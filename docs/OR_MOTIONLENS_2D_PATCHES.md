@@ -52,7 +52,7 @@ regression checks this. JPEG would not.
 
 ## 9. Prefetch
 - Inside a split: `overlay.infer()` decodes the next frames in a thread by default
-  (`overlay.Prefetcher`, `--no-prefetch` turns it off). The frames and their order
+  (`overlay.Prefetcher`, `--prefetch` turns it on). The frames and their order
   are the same.
 - Across splits: `yolopv2_server.py` claims the next job while the current one
   runs and starts decoding its first `--prefetch-depth` (64) frames.
