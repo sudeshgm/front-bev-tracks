@@ -530,21 +530,64 @@ def _cli(script, args, cwd=None):
     return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, cwd=cwd)
 
 
-def test_cli_defaults_are_old_and_each_flag_alone(tmp_path, fake_weights, old_overlay):
+def _old_checkout(tmp_path_factory):
+    """front-bev-tracks as it was before the runtime speedups (commit 8ffdcb6), with the torch 2.5.1 unsqueeze fix."""
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    folder = tmp_path_factory.mktemp("old_checkout")
+    try:
+        tar = subprocess.run(["git", "-C", str(root), "archive", OLD_OVERLAY_REF], capture_output=True, check=True).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pytest.skip(f"git object {OLD_OVERLAY_REF} not available")
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+        t.extractall(folder)
+    for name in ("overlay.py", "rfdetr_objects.py"):
+        f = folder / "scripts" / name
+        f.write_text(f.read_text().replace("score[keep, None]", "score[keep].unsqueeze(1)"))
+    return folder
+
+
+@pytest.fixture(scope="module")
+def old_checkout(tmp_path_factory):
+    return _old_checkout(tmp_path_factory)
+
+
+def test_cli_default_is_byte_identical_to_old_cli_and_each_flag_alone(tmp_path, fake_weights, old_checkout):
+    """overlay.py command line, no flags: cache file bytes == the pre-speedup overlay.py. Each exact flag alone too."""
     clip = _clip(tmp_path)
-    here = Path(__file__).resolve().parent
-    root = here.parent
+    root = Path(__file__).resolve().parent.parent
     common = ["--frames", str(clip["png"]), "--motion", str(clip["motion"]), "--camera", str(clip["camera"]),
               "--weights", str(fake_weights)]
-    # the pre-speedup CLI has no cache-only mode; --output is required, use a throwaway video name
-    old_out = tmp_path / "old.mp4"
-    r = _cli(root / "scripts" / "overlay.py", ["--help"])
-    assert r.returncode == 0
-    help_text = r.stdout
-    for flag in ("--speedups", "--yolo-nms", "--prefetch", "--single-decode", "--lane-store", "--yolo-batch",
-                 "--yolo-gpu-letterbox", "--yolo-gpu-decode", "--rfdetr-batch", "--rfdetr-tf32", "--rfdetr-optimize"):
-        assert flag in help_text, flag
-    assert "--no-prefetch" not in help_text and "--no-single-decode" not in help_text
+    old_cache = tmp_path / "old.npz"
+    r = _cli(old_checkout / "scripts" / "overlay.py", common + ["--output", str(tmp_path / "old.mp4"), "--cache", str(old_cache)])
+    assert r.returncode == 0, r.stderr[-1500:]
+    variants = {
+        "default": [],
+        "yolo_nms": ["--yolo-nms"],
+        "prefetch": ["--prefetch"],
+        "band": ["--lane-store", "band"],
+        "safe": ["--speedups", "safe"],
+        "legacy_decode": ["--legacy-decode"],
+    }
+    for name, extra in variants.items():
+        cache = tmp_path / f"{name}.npz"
+        r = _cli(root / "scripts" / "overlay.py",
+                 common + ["--output", str(tmp_path / f"{name}.mp4"), "--cache", str(cache)] + extra)
+        assert r.returncode == 0, (name, r.stderr[-1500:])
+        if name == "band" or name == "safe":
+            with np.load(old_cache, allow_pickle=True) as x, np.load(cache, allow_pickle=True) as y:
+                assert "lane_band" in y.files and "lanes" not in y.files
+                for key in ("boxes", "scores", "edges"):
+                    for p_, q_ in zip(x[key], y[key]):
+                        assert np.asarray(p_).tobytes() == np.asarray(q_).tobytes()
+                for p_, q_ in zip(ov.cache_lanes(x, CAMERA), ov.cache_lanes(y, CAMERA)):
+                    assert len(p_) == len(q_) and all(np.array_equal(u, v) for u, v in zip(p_, q_))
+        else:
+            assert old_cache.read_bytes() == cache.read_bytes(), name
 
 
 def test_cli_flag_defaults_parse_to_off():

@@ -1406,6 +1406,9 @@ def main():
                        help="band: the cache keeps the bit-packed YOLOPv2 lane band and the polylines are computed when "
                             "the cache is read (CPU job). Same polylines.")
     speed.add_argument("--legacy-decode", action="store_true", help="The old per-box Python NMS loop (same boxes).")
+    speed.add_argument("--cold-first-call", action="store_true",
+                       help="Run the first forward unoptimised (torch.jit.optimized_execution(False)). Not a speedup; off by default. "
+                            "On the T4 it did not reproduce the cold frame 0 of a fresh process.")
     speed.add_argument("--yolo-batch", type=int, default=1, help="APPROXIMATE. YOLOPv2 frames per forward pass.")
     speed.add_argument("--yolo-gpu-letterbox", action="store_true", help="APPROXIMATE. Resize and pad on the device.")
     speed.add_argument("--yolo-gpu-decode", action="store_true", help="APPROXIMATE. Sigmoid and conf filter on the device.")
@@ -1464,6 +1467,7 @@ def main():
             gpu_letterbox=args.yolo_gpu_letterbox, gpu_decode=args.yolo_gpu_decode, lane_store=args.lane_store,
             prefetch=args.prefetch, rf_job=rf_job, legacy_decode=args.legacy_decode,
             fast_nms=(args.yolo_nms or args.speedups == "safe") and not args.legacy_decode,
+            cold_first_call=args.cold_first_call,
         )
         source = open_frames(args.video, args.frames, camera, args.repeat)
     if args.rfdetr:
